@@ -77,7 +77,12 @@ app.get("/download", (req, res) => {
     res.setHeader("Content-Disposition", `attachment; filename="${name}.ts"`);
   });
   p.stdout.pipe(res);
+  p.on("error", (e) => {
+    if (!res.headersSent) res.status(500).json({ error: `yt-dlp: ${e.message}` });
+    else res.end();
+  });
   p.on("close", (code) => {
+    if (res.writableEnded) return;
     if (!started && !res.headersSent) res.status(500).json({ error: err.slice(-500) || `yt-dlp exit ${code}` });
     else res.end();
   });
