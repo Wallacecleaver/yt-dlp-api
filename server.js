@@ -1,3 +1,4 @@
+require("dotenv").config(); // charge un éventuel fichier .env (local ou compose)
 const express = require("express");
 const crypto = require("crypto");
 const fs = require("fs");
@@ -8,6 +9,8 @@ const { execFile, spawn } = require("child_process");
 
 const app = express();
 app.disable("x-powered-by");
+// Derrière un unique reverse proxy de confiance (WDook, nginx...) : TRUST_PROXY=1 (cookie Secure, IP réelle).
+if (process.env.TRUST_PROXY) app.set("trust proxy", /^\d+$/.test(process.env.TRUST_PROXY) ? Number(process.env.TRUST_PROXY) : process.env.TRUST_PROXY);
 
 // ---------- Configuration ----------
 function intEnv(name, def) {
@@ -34,6 +37,10 @@ const MAX_CACHE_BYTES = intEnv("CACHE_MAX_MB", 2000) * 1024 * 1024;
 const MAX_FILE_MB = intEnv("MAX_FILE_MB", 300);
 const MAX_QUEUE = intEnv("MAX_QUEUE", 5);
 const MAX_HEIGHT = Math.min(2160, Math.max(240, intEnv("TRAILER_MAX_HEIGHT", 1080)));
+// Dashboard (/dashboard) : activé seulement si DASHBOARD_PASSWORD est défini (8 caractères minimum).
+const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || "";
+const DASHBOARD_ENABLED = DASHBOARD_PASSWORD.length >= 8;
+if (DASHBOARD_PASSWORD && !DASHBOARD_ENABLED) console.error("DASHBOARD_PASSWORD doit faire au moins 8 caractères : dashboard désactivé.");
 
 // ---------- Auth ----------
 function safeEqual(a, b) {
@@ -53,6 +60,8 @@ function givenToken(req) {
 app.get("/health", (req, res) => res.json({ ok: true }));
 
 app.use((req, res, next) => {
+  // Le dashboard a sa propre authentification (mot de passe + session).
+  if (DASHBOARD_ENABLED && (req.path === "/" || req.path === "/dashboard" || req.path.startsWith("/dashboard/"))) return next();
   if (!TOKEN || !safeEqual(givenToken(req), TOKEN)) return res.status(401).json({ error: "unauthorized" });
   next();
 });
@@ -314,17 +323,78 @@ async function sendTrailer(id, res) {
 app.get("/trailer/:id.mp4", (req, res) => sendTrailer(ID_RE.test(req.params.id) ? req.params.id : null, res));
 app.get("/trailer", (req, res) => sendTrailer(videoId(req.query.url || req.query.id), res));
 
-// Taille du cache / vidage manuel
-app.get("/cache", (req, res) => {
+// ---------- Cache : taille / vidage ----------
+function cacheStats() {
   const entries = listCache();
-  res.json({ files: entries.length, bytes: entries.reduce((n, e) => n + e.size, 0) });
-});
-app.delete("/cache", (req, res) => {
+  return { files: entries.length, bytes: entries.reduce((n, e) => n + e.size, 0) };
+}
+function removeFromCache(id) {
+  failed.delete(id);
+  try { fs.unlinkSync(fileFor(id)); return 1; } catch { return 0; }
+}
+function clearCache() {
   const entries = listCache();
   for (const e of entries) { try { fs.unlinkSync(e.file); } catch { /* ignoré */ } }
   failed.clear();
-  res.json({ removed: entries.length });
-});
+  return entries.length;
+}
+app.get("/cache", (req, res) => res.json(cacheStats()));
+app.delete("/cache", (req, res) => res.json({ removed: clearCache() }));
+
+// ---------- Cookies YouTube (compte Google jetable) ----------
+function normalizeCookies(text) {
+  const kept = [];
+  let hasAuth = false;
+  for (const raw of String(text || "").replace(/\r/g, "").split("\n")) {
+    const line = raw.replace(/^\s+/, "");
+    if (!line || (line.startsWith("#") && !line.startsWith("#HttpOnly_"))) continue;
+    const parts = line.split("\t");
+    if (parts.length < 7) continue;
+    const domain = parts[0].replace(/^#HttpOnly_/, "").toLowerCase();
+    if (!/(^|\.)(youtube\.com|google\.com|youtube-nocookie\.com)$/.test(domain)) continue; // rien d'autre n'est conservé
+    if (/^(__Secure-)?(1|3)PSID$|^SAPISID$|^LOGIN_INFO$/.test(parts[5])) hasAuth = true;
+    kept.push(parts.slice(0, 7).join("\t"));
+  }
+  return { content: kept.length ? `# Netscape HTTP Cookie File\n${kept.join("\n")}\n` : "", count: kept.length, hasAuth };
+}
+const cookies = {
+  save(text) {
+    const parsed = normalizeCookies(text);
+    if (!parsed.count) throw new Error("Aucun cookie YouTube/Google valide (format Netscape « cookies.txt » attendu).");
+    fs.mkdirSync(path.dirname(COOKIES_FILE), { recursive: true });
+    fs.writeFileSync(COOKIES_FILE, parsed.content, { mode: 0o600 });
+    failed.clear();
+  },
+  remove() { try { fs.unlinkSync(COOKIES_FILE); } catch { /* déjà absent */ } failed.clear(); },
+  status() {
+    try {
+      const parsed = normalizeCookies(fs.readFileSync(COOKIES_FILE, "utf8"));
+      return { present: true, count: parsed.count, hasAuth: parsed.hasAuth, updatedAt: fs.statSync(COOKIES_FILE).mtime.toISOString() };
+    } catch { return { present: false, count: 0, hasAuth: false }; }
+  },
+};
+
+let versionCache = { at: 0, value: null };
+function ytdlpVersion() {
+  if (Date.now() - versionCache.at < 60000) return Promise.resolve(versionCache.value);
+  return new Promise((resolve) => execFile(BIN, ["--version"], { timeout: 10000 }, (err, out) => {
+    versionCache = { at: Date.now(), value: err ? null : String(out).trim() };
+    resolve(versionCache.value);
+  }));
+}
+
+// ---------- Dashboard ----------
+if (DASHBOARD_ENABLED) {
+  require("./dashboard")(app, {
+    password: DASHBOARD_PASSWORD,
+    token: TOKEN,
+    getFile, videoId, listCache, removeFromCache, clearCache, cookies, ytdlpVersion,
+    status: () => ({
+      activeDownloads, waiting, maxHeight: MAX_HEIGHT, cacheTtlHours: FILE_TTL_MS / 3600000,
+      cache: cacheStats(), cookies: cookies.status(),
+    }),
+  });
+}
 
 const server = app.listen(process.env.PORT || 3000, () => console.log("yt-dlp API ready"));
 for (const sig of ["SIGINT", "SIGTERM"]) process.once(sig, () => server.close(() => process.exit(0)));

@@ -2,6 +2,15 @@
 
 Mini API HTTP autour de yt-dlp, à déployer avec WDook (Dockerfile, port 3000).
 
+## Dashboard
+
+Interface web simple sur `/dashboard` (`/` y redirige) : préparer un trailer et le lire, voir et vider le cache, état de yt-dlp, dépôt des cookies YouTube.
+
+- Activé uniquement si `DASHBOARD_PASSWORD` est défini (8 caractères minimum), dans les variables d'environnement WDook ou dans un fichier `.env` (voir `.env.example`).
+- Connexion par mot de passe, session de 12 h (cookie `HttpOnly`, `SameSite=Strict`), blocage 15 min après 5 échecs.
+- Derrière un reverse proxy HTTPS, ajoute `TRUST_PROXY=1` pour que le cookie soit `Secure` et que l'IP réelle soit vue.
+- Le dashboard n'utilise pas `API_TOKEN` : l'API garde son token, le dashboard son mot de passe.
+
 ## Authentification
 
 Variable requise : `API_TOKEN`. Envoie-le dans l'en-tête `Authorization: Bearer <token>` (ou `x-api-token`).
@@ -25,6 +34,8 @@ Exemple pour l'autre projet : `curl -H "Authorization: Bearer $TOKEN" https://to
 | Variable | Défaut | Rôle |
 | --- | --- | --- |
 | `API_TOKEN` | — | obligatoire |
+| `DASHBOARD_PASSWORD` | vide | mot de passe du dashboard (8 car. min). Vide = dashboard désactivé |
+| `TRUST_PROXY` | vide | `1` derrière un unique reverse proxy de confiance |
 | `ALLOWED_HOSTS` | vide | domaines autorisés, séparés par des virgules (ex. `youtube.com,youtu.be,twitch.tv`). Vide = tout domaine public. Les adresses locales/privées sont toujours refusées |
 | `DATA_DIR` | `/data` | cache et cookies : monte un volume dessus pour garder le cache entre deux déploiements |
 | `COOKIES_FILE` | `$DATA_DIR/cookies.txt` | cookies Netscape d'un compte Google **jetable** si YouTube bloque l'IP du VPS |

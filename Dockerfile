@@ -11,7 +11,9 @@ RUN install -d -o node -g node -m 0700 /data
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund --no-update-notifier
-COPY --chown=node:node server.js ./
+COPY --chown=node:node server.js dashboard.js ./
+COPY --chown=node:node views ./views
+COPY --chown=node:node public ./public
 
 ENV NODE_ENV=production PORT=3000 DATA_DIR=/data
 VOLUME ["/data"]
