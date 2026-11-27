@@ -1,11 +1,23 @@
-FROM node:20-slim
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg python3 curl ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
-    -o /usr/local/bin/yt-dlp && chmod a+rx /usr/local/bin/yt-dlp
+FROM node:24-bookworm-slim
+
+# yt-dlp (script autonome + Python) et ffmpeg pour assembler image + son en MP4.
+# yt-dlp est installé en "latest" : reconstruis l'image régulièrement, YouTube casse souvent les anciennes versions.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ffmpeg curl ca-certificates \
+  && rm -rf /var/lib/apt/lists/* \
+  && curl -fsSL -o /usr/local/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
+  && chmod 755 /usr/local/bin/yt-dlp && chown node:node /usr/local/bin/yt-dlp
+RUN install -d -o node -g node -m 0700 /data
+
 WORKDIR /app
-COPY package.json ./
-RUN npm install --omit=dev
-COPY server.js ./
-ENV PORT=3000
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund --no-update-notifier
+COPY --chown=node:node server.js ./
+
+ENV NODE_ENV=production PORT=3000 DATA_DIR=/data
+VOLUME ["/data"]
+
+USER node
+EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
 CMD ["node", "server.js"]

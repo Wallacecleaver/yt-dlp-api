@@ -1,26 +1,84 @@
 const express = require("express");
 const crypto = require("crypto");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const net = require("net");
 const { execFile, spawn } = require("child_process");
 
 const app = express();
-const TOKEN = process.env.API_TOKEN;
+app.disable("x-powered-by");
 
+// ---------- Configuration ----------
+function intEnv(name, def) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? n : def;
+}
+const TOKEN = process.env.API_TOKEN;
+const BIN = process.env.YTDLP_BIN || "yt-dlp";
+const EXTRA_ARGS = String(process.env.YTDLP_EXTRA_ARGS || "").split(/\s+/).filter(Boolean);
+// YouTube a besoin d'un runtime JS externe pour résoudre certains liens ("off" pour désactiver).
+const JS_RUNTIME = process.env.YTDLP_JS_RUNTIME || "node";
+// Liste blanche optionnelle de domaines (ex. "youtube.com,youtu.be,twitch.tv"). Vide = tout domaine public.
+const ALLOWED_HOSTS = String(process.env.ALLOWED_HOSTS || "")
+  .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+const DATA_DIR = path.resolve(process.env.DATA_DIR || (fs.existsSync("/data") ? "/data" : path.join(process.cwd(), "data")));
+const CACHE_DIR = path.join(DATA_DIR, "cache");
+// Cookies Netscape d'un compte Google jetable (YouTube bloque souvent les IP de VPS).
+const COOKIES_FILE = process.env.COOKIES_FILE || path.join(DATA_DIR, "cookies.txt");
+const MAX_CONCURRENT_DOWNLOADS = intEnv("MAX_CONCURRENT_DOWNLOADS", 2);
+const DOWNLOAD_TIMEOUT_MS = intEnv("DOWNLOAD_TIMEOUT_SEC", 7200) * 1000;
+const TRAILER_TIMEOUT_MS = intEnv("TRAILER_TIMEOUT_SEC", 180) * 1000;
+const FILE_TTL_MS = intEnv("CACHE_TTL_HOURS", 24) * 3600 * 1000;
+const MAX_CACHE_BYTES = intEnv("CACHE_MAX_MB", 2000) * 1024 * 1024;
+const MAX_FILE_MB = intEnv("MAX_FILE_MB", 300);
+const MAX_QUEUE = intEnv("MAX_QUEUE", 5);
+const MAX_HEIGHT = Math.min(2160, Math.max(240, intEnv("TRAILER_MAX_HEIGHT", 1080)));
+
+// ---------- Auth ----------
 function safeEqual(a, b) {
   const x = Buffer.from(String(a || ""));
   const y = Buffer.from(String(b || ""));
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
+// Préférer l'en-tête "Authorization: Bearer <token>" (ou "x-api-token") : ?token= reste accepté
+// pour ne pas casser l'existant, mais finit dans les logs du reverse proxy.
+function givenToken(req) {
+  const auth = req.get("authorization") || "";
+  const bearer = /^Bearer\s+(.+)$/i.exec(auth);
+  return (bearer && bearer[1]) || req.get("x-api-token") || req.query.token;
+}
+
+app.get("/health", (req, res) => res.json({ ok: true }));
+
 app.use((req, res, next) => {
-  if (!TOKEN || !safeEqual(req.query.token, TOKEN)) return res.status(401).json({ error: "unauthorized" });
+  if (!TOKEN || !safeEqual(givenToken(req), TOKEN)) return res.status(401).json({ error: "unauthorized" });
   next();
 });
 
-// Valide l'URL (http/https uniquement) pour éviter l'injection d'options yt-dlp
+// ---------- Validation ----------
+function isPrivateHost(host) {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
+  const version = net.isIP(h);
+  if (version === 4) {
+    const [a, b] = h.split(".").map(Number);
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+  }
+  if (version === 6) return h === "::1" || h === "::" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith("::ffff:");
+  return false;
+}
+
+// http/https uniquement, pas d'hôte interne (SSRF), liste blanche optionnelle, "--" devant l'URL côté yt-dlp.
 function getUrl(req, res) {
   try {
     const u = new URL(String(req.query.url || ""));
     if (!["http:", "https:"].includes(u.protocol)) throw new Error("bad protocol");
+    const host = u.hostname.toLowerCase();
+    if (isPrivateHost(host)) throw new Error("private host");
+    if (ALLOWED_HOSTS.length && !ALLOWED_HOSTS.some((a) => host === a || host.endsWith("." + a))) throw new Error("host not allowed");
     return u.toString();
   } catch {
     res.status(400).json({ error: "invalid url" });
@@ -28,15 +86,57 @@ function getUrl(req, res) {
   }
 }
 
-function ytdlp(args) {
+const ID_RE = /^[A-Za-z0-9_-]{11}$/;
+// Accepte un identifiant YouTube ou un lien youtube.com / youtu.be / shorts / embed.
+function videoId(input) {
+  const text = typeof input === "string" ? input.trim() : "";
+  if (ID_RE.test(text)) return text;
+  try {
+    const u = new URL(text);
+    if (u.protocol !== "https:") return null;
+    let id = null;
+    if (["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"].includes(u.hostname)) {
+      id = u.searchParams.get("v") || (/^\/(?:shorts|embed|live)\/([^/?#]+)/.exec(u.pathname) || [])[1];
+    } else if (u.hostname === "youtu.be") {
+      id = u.pathname.slice(1).split("/")[0];
+    }
+    return ID_RE.test(id || "") ? id : null;
+  } catch { return null; }
+}
+
+// ---------- yt-dlp ----------
+// Arguments communs : runtime JS, cookies (copie temporaire : yt-dlp réécrit parfois le fichier), extras.
+function prepare(extra = []) {
+  const args = ["--no-warnings", "--no-color"];
+  if (JS_RUNTIME !== "off") args.push("--js-runtimes", JS_RUNTIME);
+  let copy = null;
+  if (fs.existsSync(COOKIES_FILE)) {
+    copy = path.join(os.tmpdir(), `ytdlp-cookies-${crypto.randomUUID()}.txt`);
+    try { fs.copyFileSync(COOKIES_FILE, copy); fs.chmodSync(copy, 0o600); args.push("--cookies", copy); } catch { copy = null; }
+  }
+  args.push(...EXTRA_ARGS, ...extra);
+  return { args, cleanup() { if (copy) { try { fs.unlinkSync(copy); } catch { /* déjà supprimé */ } } } };
+}
+
+function explain(stderr, fallback) {
+  const text = String(stderr || "");
+  if (/Sign in to confirm|not a bot/i.test(text)) {
+    return "YouTube bloque l'IP du serveur : ajoute un fichier de cookies (COOKIES_FILE, compte Google jetable).";
+  }
+  return text.slice(-500) || fallback;
+}
+
+function ytdlp(extra, timeout = 30000) {
   return new Promise((resolve, reject) => {
-    execFile("yt-dlp", args, { timeout: 30000, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) =>
-      err ? reject(new Error(stderr || err.message)) : resolve(stdout)
-    );
+    const p = prepare(extra);
+    execFile(BIN, p.args, { timeout, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
+      p.cleanup();
+      err ? reject(new Error(explain(stderr, err.message))) : resolve(stdout);
+    });
   });
 }
 
-// /info?url=...&token=...  -> métadonnées JSON
+// /info?url=...  -> métadonnées JSON
 app.get("/info", async (req, res) => {
   const url = getUrl(req, res); if (!url) return;
   try {
@@ -44,7 +144,9 @@ app.get("/info", async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// /stream?url=...&token=...  -> URL directe du flux
+// /stream?url=...  -> URL directe du flux.
+// Attention : ces liens sont liés à l'IP de ce serveur, ils ne sont pas lisibles depuis une autre machine.
+// Pour retransmettre une vidéo à un autre projet, utiliser /trailer.
 app.get("/stream", async (req, res) => {
   const url = getUrl(req, res); if (!url) return;
   try {
@@ -53,24 +155,30 @@ app.get("/stream", async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// /download?url=...&token=...&quality=1080&filename=ma_vod
-// Télécharge la VOD et la renvoie en streaming (pas de stockage sur le serveur).
-// Sortie en MPEG-TS (streamable via pipe, lisible par VLC/ffmpeg ; remux en mp4 possible ensuite).
+// /download?url=...&quality=1080&filename=ma_vod
+// Télécharge la VOD et la renvoie en streaming (pas de stockage), en MPEG-TS.
+let activeDownloads = 0;
 app.get("/download", (req, res) => {
   const url = getUrl(req, res); if (!url) return;
+  if (activeDownloads >= MAX_CONCURRENT_DOWNLOADS) {
+    res.set("Retry-After", "30");
+    return res.status(429).json({ error: "trop de téléchargements en cours" });
+  }
 
   const q = parseInt(req.query.quality, 10);
   const fmt = q > 0 ? `b[height<=${q}]/b` : "b";
   const name = String(req.query.filename || "vod").replace(/[^\w.-]+/g, "_").slice(0, 100);
 
-  const p = spawn("yt-dlp", [
-    "-f", fmt, "--no-playlist", "--hls-use-mpegts",
-    "--concurrent-fragments", "4", "-q", "--no-warnings", "-o", "-", "--", url,
-  ]);
+  activeDownloads++;
+  const prep = prepare(["-f", fmt, "--no-playlist", "--hls-use-mpegts", "--concurrent-fragments", "4", "-q", "-o", "-", "--", url]);
+  const p = spawn(BIN, prep.args);
+  const timer = setTimeout(() => p.kill("SIGKILL"), DOWNLOAD_TIMEOUT_MS);
+  let finished = false;
+  const done = () => { if (finished) return; finished = true; clearTimeout(timer); prep.cleanup(); activeDownloads--; };
 
   let started = false;
   let err = "";
-  p.stderr.on("data", (d) => { err += d; });
+  p.stderr.on("data", (d) => { if (err.length < 20000) err += d; });
   p.stdout.once("data", () => {
     started = true;
     res.setHeader("Content-Type", "video/mp2t");
@@ -78,15 +186,145 @@ app.get("/download", (req, res) => {
   });
   p.stdout.pipe(res);
   p.on("error", (e) => {
+    done();
     if (!res.headersSent) res.status(500).json({ error: `yt-dlp: ${e.message}` });
     else res.end();
   });
   p.on("close", (code) => {
+    done();
     if (res.writableEnded) return;
-    if (!started && !res.headersSent) res.status(500).json({ error: err.slice(-500) || `yt-dlp exit ${code}` });
+    if (!started && !res.headersSent) res.status(500).json({ error: explain(err, `yt-dlp exit ${code}`) });
     else res.end();
   });
   res.on("close", () => p.kill("SIGKILL")); // le client coupe -> on arrête yt-dlp
 });
 
-app.listen(process.env.PORT || 3000, () => console.log("yt-dlp API ready"));
+// ---------- /trailer : MP4 téléchargé une fois, gardé en cache disque, servi avec Range ----------
+// GET /trailer/<id>.mp4  ou  GET /trailer?url=<lien YouTube ou id>
+// MP4 H.264 jusqu'à TRAILER_MAX_HEIGHT, image + son assemblés par ffmpeg (repli : MP4 tout-en-un).
+const SIMPLE_FORMAT = `b[ext=mp4][protocol=https][height<=${MAX_HEIGHT}]/b[ext=mp4][protocol=https]`;
+const TRAILER_FORMAT = `bv*[height<=${MAX_HEIGHT}][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/${SIMPLE_FORMAT}`;
+const fileFor = (id) => path.join(CACHE_DIR, `${id}.mp4`);
+
+// Un vrai MP4 commence par une boîte « ftyp » (octets 4 à 8).
+function isMp4(file) {
+  try {
+    const fd = fs.openSync(file, "r");
+    const head = Buffer.alloc(8);
+    fs.readSync(fd, head, 0, 8, 0);
+    fs.closeSync(fd);
+    return head.toString("latin1", 4, 8) === "ftyp";
+  } catch { return false; }
+}
+
+function freshFile(id) {
+  try {
+    const st = fs.statSync(fileFor(id));
+    if (st.size > 0 && Date.now() - st.mtimeMs < FILE_TTL_MS && isMp4(fileFor(id))) return fileFor(id);
+  } catch { /* absent */ }
+  return null;
+}
+
+function listCache() {
+  try {
+    return fs.readdirSync(CACHE_DIR).filter((n) => n.endsWith(".mp4")).map((name) => {
+      const file = path.join(CACHE_DIR, name);
+      const st = fs.statSync(file);
+      return { file, size: st.size, mtime: st.mtimeMs };
+    });
+  } catch { return []; }
+}
+
+function prune() {
+  const now = Date.now();
+  for (const e of listCache()) if (now - e.mtime > FILE_TTL_MS) { try { fs.unlinkSync(e.file); } catch { /* ignoré */ } }
+  const entries = listCache().sort((a, b) => a.mtime - b.mtime);
+  let total = entries.reduce((n, e) => n + e.size, 0);
+  for (const e of entries) {
+    if (total <= MAX_CACHE_BYTES * 0.8) break;
+    try { fs.unlinkSync(e.file); total -= e.size; } catch { /* ignoré */ }
+  }
+  try { // restes de téléchargements interrompus
+    for (const name of fs.readdirSync(CACHE_DIR)) {
+      if (/\.(part|ytdl|temp)/.test(name)) {
+        const f = path.join(CACHE_DIR, name);
+        if (now - fs.statSync(f).mtimeMs > 10 * 60 * 1000) fs.unlinkSync(f);
+      }
+    }
+  } catch { /* dossier absent */ }
+}
+
+async function download(id) {
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
+  prune();
+  const target = fileFor(id);
+  try {
+    await ytdlp(["--no-playlist", "-f", TRAILER_FORMAT, "--merge-output-format", "mp4",
+      "--max-filesize", `${MAX_FILE_MB}M`, "--no-mtime", "--force-overwrites", "-q",
+      "-o", target, "--", `https://www.youtube.com/watch?v=${id}`], TRAILER_TIMEOUT_MS);
+  } catch (e) {
+    try { fs.unlinkSync(target); } catch { /* ignoré */ }
+    throw e;
+  }
+  if (!freshFile(id)) {
+    try { fs.unlinkSync(target); } catch { /* ignoré */ }
+    throw new Error("fichier téléchargé illisible (format non MP4)");
+  }
+  return target;
+}
+
+// File d'attente : un téléchargement à la fois, les échecs sont mémorisés 10 min.
+const failed = new Map();   // id -> { until, error }
+const inflight = new Map(); // id -> promesse
+let chain = Promise.resolve();
+let waiting = 0;
+
+function getFile(id) {
+  const ready = freshFile(id);
+  if (ready) { try { const now = new Date(); fs.utimesSync(ready, now, now); } catch { /* ignoré */ } return Promise.resolve(ready); }
+  const known = failed.get(id);
+  if (known && known.until > Date.now()) return Promise.reject(known.error);
+  if (inflight.has(id)) return inflight.get(id);
+  if (waiting >= MAX_QUEUE) return Promise.reject(Object.assign(new Error("trop de téléchargements en attente"), { status: 429 }));
+  waiting++;
+  const job = chain.then(() => freshFile(id) || download(id));
+  chain = job.catch(() => { /* la chaîne continue */ });
+  const work = job
+    .then((file) => { failed.delete(id); return file; })
+    .catch((e) => { if (e.status !== 429) failed.set(id, { until: Date.now() + 10 * 60 * 1000, error: e }); throw e; })
+    .finally(() => { waiting--; inflight.delete(id); });
+  inflight.set(id, work);
+  return work;
+}
+
+async function sendTrailer(id, res) {
+  if (!id) return res.status(400).json({ error: "identifiant ou lien YouTube invalide" });
+  let file;
+  try { file = await getFile(id); } catch (e) {
+    if (e.status === 429) res.set("Retry-After", "30");
+    return res.status(e.status || 502).json({ error: String(e.message).slice(0, 300) });
+  }
+  res.sendFile(file, {
+    headers: { "Content-Type": "video/mp4", "Cache-Control": "private, max-age=600" },
+    cacheControl: false,
+    dotfiles: "allow",
+  });
+}
+
+app.get("/trailer/:id.mp4", (req, res) => sendTrailer(ID_RE.test(req.params.id) ? req.params.id : null, res));
+app.get("/trailer", (req, res) => sendTrailer(videoId(req.query.url || req.query.id), res));
+
+// Taille du cache / vidage manuel
+app.get("/cache", (req, res) => {
+  const entries = listCache();
+  res.json({ files: entries.length, bytes: entries.reduce((n, e) => n + e.size, 0) });
+});
+app.delete("/cache", (req, res) => {
+  const entries = listCache();
+  for (const e of entries) { try { fs.unlinkSync(e.file); } catch { /* ignoré */ } }
+  failed.clear();
+  res.json({ removed: entries.length });
+});
+
+const server = app.listen(process.env.PORT || 3000, () => console.log("yt-dlp API ready"));
+for (const sig of ["SIGINT", "SIGTERM"]) process.once(sig, () => server.close(() => process.exit(0)));

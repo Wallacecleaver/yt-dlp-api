@@ -1,3 +1,5 @@
 node_modules
+data
 cookies.txt
 .env
+.git
