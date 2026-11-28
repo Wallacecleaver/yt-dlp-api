@@ -217,7 +217,7 @@ const SIMPLE_FORMAT = `b[ext=mp4][protocol=https][height<=${MAX_HEIGHT}]/b[ext=m
 const TRAILER_FORMAT = `bv*[height<=${MAX_HEIGHT}][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/${SIMPLE_FORMAT}`;
 const TRAILER_DOWNLOAD_ARGS = ["--concurrent-fragments", String(TRAILER_CONNECTIONS)];
 if (TRAILER_CONNECTIONS > 1) {
-  TRAILER_DOWNLOAD_ARGS.push("--downloader", "http,https:aria2c", "--downloader-args",
+  TRAILER_DOWNLOAD_ARGS.push("--downloader", "http:aria2c", "--downloader-args",
     `aria2c:-x ${TRAILER_CONNECTIONS} -s ${TRAILER_CONNECTIONS} -k 2M --max-tries=2 --timeout=10`);
 }
 const fileFor = (id) => path.join(CACHE_DIR, `${id}.mp4`);
@@ -295,7 +295,7 @@ async function download(id) {
       if (TRAILER_CONNECTIONS === 1 || remaining <= 0 || !/aria2c exited with code \d+/i.test(e.message)) throw e;
       // Le repli repart d'un fichier neuf. Les fragments aria2c ne sont pas réutilisables par yt-dlp.
       output = path.join(staging, "native.mp4");
-      await ytdlp([...args, "--downloader", "http,https:native", "-o", output, "--", url], remaining,
+      await ytdlp([...args, "--downloader", "http:native", "-o", output, "--", url], remaining,
         ["--concurrent-fragments", String(TRAILER_CONNECTIONS)]);
     }
     if (!isMp4(output)) throw new Error("fichier téléchargé illisible (format non MP4)");
