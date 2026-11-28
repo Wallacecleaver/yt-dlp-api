@@ -1,0 +1,41 @@
+services:
+  api:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    network_mode: service:gluetun
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+    volumes:
+      - data:/data
+
+  gluetun:
+    image: qmcgaw/gluetun:v3.41.3
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    env_file:
+      - path: .env.vpn/credentials.env
+        format: raw
+    environment:
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: openvpn
+      OPENVPN_CUSTOM_CONFIG: /gluetun/tunnel.ovpn
+      FIREWALL: "on"
+      FIREWALL_INPUT_PORTS: "3000"
+    volumes:
+      - type: bind
+        source: ./.env.vpn/tunnel.ovpn
+        target: /gluetun/tunnel.ovpn
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-4006}:3000"
+
+volumes:
+  data:

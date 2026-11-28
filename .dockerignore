@@ -3,3 +3,4 @@ data
 cookies.txt
 .env
 .git
+.env.vpn/

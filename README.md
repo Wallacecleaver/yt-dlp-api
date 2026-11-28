@@ -46,6 +46,31 @@ Exemple pour l'autre projet : `curl -H "Authorization: Bearer $TOKEN" https://to
 | `MAX_CONCURRENT_DOWNLOADS` · `MAX_QUEUE` | `2` · `5` | `/download` en parallèle · trailers en attente |
 | `DOWNLOAD_TIMEOUT_SEC` · `TRAILER_TIMEOUT_SEC` | `7200` · `180` | délais maximum |
 
+## Déploiement VPN avec Gluetun
+
+Sur un hôte Linux avec Docker Engine 25 ou plus récent et Docker Compose 2.30 ou plus récent, `docker-compose.vpn.yml` fait passer les connexions sortantes de l’API, y compris celles de yt-dlp, par Gluetun. Le conteneur Gluetun utilise `NET_ADMIN` et `/dev/net/tun`. Le reverse proxy de l’hôte peut joindre l’API à `127.0.0.1:4006`. Règle `HOST_PORT` dans `.env` pour reprendre un autre port.
+
+1. Prépare `.env` à partir de `.env.example` et renseigne `API_TOKEN`. Si tu migres une instance en service, reprends ses identifiants et réglages.
+2. Crée `.env.vpn/` avec `umask 077`, puis place ton profil OpenVPN dans `.env.vpn/tunnel.ovpn`. La ligne `remote` doit utiliser une adresse IP. [Profils OpenVPN avec Gluetun](https://github.com/qdm12/gluetun-wiki/blob/main/setup/openvpn-configuration-file.md)
+3. Dans `.env.vpn/credentials.env`, indique `OPENVPN_USER` et `OPENVPN_PASSWORD` sous la forme `NOM=valeur`, sans guillemets. Pour une sortie française avec VPNBook, récupère les identifiants affichés sur la page du profil. Le fournisseur renouvelle régulièrement son mot de passe. [VPNBook](https://www.vpnbook.com/freevpn/openvpn)
+
+Pour une installation existante, veille à rattacher son volume `/data` avant la bascule. Il contient le cache et les éventuels cookies. Avec un gestionnaire de déploiement par Dockerfile, arrête les redéploiements de cette instance avant de libérer son port pour la pile Compose.
+
+```sh
+docker compose -f docker-compose.vpn.yml config --quiet &&
+docker compose -f docker-compose.vpn.yml up -d --build --wait --wait-timeout 180
+
+curl -fsS http://127.0.0.1:4006/health
+docker compose -f docker-compose.vpn.yml exec -T api \
+  curl -fsS --max-time 15 https://ipinfo.io/country
+```
+
+Pour actualiser l’API après un push, récupère la révision voulue et relance `docker compose -f docker-compose.vpn.yml up -d --build --wait`. Après un changement des identifiants ou du profil VPN, applique-le en recréant les deux conteneurs.
+
+```sh
+docker compose -f docker-compose.vpn.yml up -d --force-recreate --wait gluetun api
+```
+
 ## Maintenance
 
 yt-dlp est installé en « latest » au build : reconstruis l'image régulièrement, YouTube casse souvent les anciennes versions.
