@@ -32,6 +32,8 @@ const COOKIES_FILE = process.env.COOKIES_FILE || path.join(DATA_DIR, "cookies.tx
 const MAX_CONCURRENT_DOWNLOADS = intEnv("MAX_CONCURRENT_DOWNLOADS", 2);
 const DOWNLOAD_TIMEOUT_MS = intEnv("DOWNLOAD_TIMEOUT_SEC", 7200) * 1000;
 const TRAILER_TIMEOUT_MS = intEnv("TRAILER_TIMEOUT_SEC", 180) * 1000;
+const TRAILER_CONCURRENCY = Math.min(4, Math.max(1, Math.floor(intEnv("TRAILER_CONCURRENCY", 2))));
+const TRAILER_CONNECTIONS = Math.min(8, Math.max(1, Math.floor(intEnv("TRAILER_CONNECTIONS", 4))));
 const FILE_TTL_MS = intEnv("CACHE_TTL_HOURS", 24) * 3600 * 1000;
 const MAX_CACHE_BYTES = intEnv("CACHE_MAX_MB", 2000) * 1024 * 1024;
 const MAX_FILE_MB = intEnv("MAX_FILE_MB", 300);
@@ -115,7 +117,7 @@ function videoId(input) {
 
 // ---------- yt-dlp ----------
 // Arguments communs : runtime JS, cookies (copie temporaire : yt-dlp réécrit parfois le fichier), extras.
-function prepare(extra = []) {
+function prepare(extra = [], defaults = []) {
   const args = ["--no-warnings", "--no-color"];
   if (JS_RUNTIME !== "off") args.push("--js-runtimes", JS_RUNTIME);
   let copy = null;
@@ -123,7 +125,7 @@ function prepare(extra = []) {
     copy = path.join(os.tmpdir(), `ytdlp-cookies-${crypto.randomUUID()}.txt`);
     try { fs.copyFileSync(COOKIES_FILE, copy); fs.chmodSync(copy, 0o600); args.push("--cookies", copy); } catch { copy = null; }
   }
-  args.push(...EXTRA_ARGS, ...extra);
+  args.push(...defaults, ...EXTRA_ARGS, ...extra);
   return { args, cleanup() { if (copy) { try { fs.unlinkSync(copy); } catch { /* déjà supprimé */ } } } };
 }
 
@@ -135,9 +137,9 @@ function explain(stderr, fallback) {
   return text.slice(-500) || fallback;
 }
 
-function ytdlp(extra, timeout = 30000) {
+function ytdlp(extra, timeout = 30000, defaults = []) {
   return new Promise((resolve, reject) => {
-    const p = prepare(extra);
+    const p = prepare(extra, defaults);
     execFile(BIN, p.args, { timeout, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
       p.cleanup();
       err ? reject(new Error(explain(stderr, err.message))) : resolve(stdout);
@@ -213,6 +215,11 @@ app.get("/download", (req, res) => {
 // MP4 H.264 jusqu'à TRAILER_MAX_HEIGHT, image + son assemblés par ffmpeg (repli : MP4 tout-en-un).
 const SIMPLE_FORMAT = `b[ext=mp4][protocol=https][height<=${MAX_HEIGHT}]/b[ext=mp4][protocol=https]`;
 const TRAILER_FORMAT = `bv*[height<=${MAX_HEIGHT}][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/${SIMPLE_FORMAT}`;
+const TRAILER_DOWNLOAD_ARGS = ["--concurrent-fragments", String(TRAILER_CONNECTIONS)];
+if (TRAILER_CONNECTIONS > 1) {
+  TRAILER_DOWNLOAD_ARGS.push("--downloader", "http,https:aria2c", "--downloader-args",
+    `aria2c:-x ${TRAILER_CONNECTIONS} -s ${TRAILER_CONNECTIONS} -k 2M --max-tries=2 --timeout=10`);
+}
 const fileFor = (id) => path.join(CACHE_DIR, `${id}.mp4`);
 
 // Un vrai MP4 commence par une boîte « ftyp » (octets 4 à 8).
@@ -255,7 +262,13 @@ function prune() {
   }
   try { // restes de téléchargements interrompus
     for (const name of fs.readdirSync(CACHE_DIR)) {
-      if (/\.(part|ytdl|temp)/.test(name)) {
+      if (/^\.trailer-[\w-]+$/.test(name)) {
+        const staging = path.join(CACHE_DIR, name);
+        const info = fs.lstatSync(staging);
+        if (info.isDirectory() && now - info.mtimeMs > Math.max(600_000, 2 * TRAILER_TIMEOUT_MS)) {
+          fs.rmSync(staging, { recursive: true, force: true });
+        }
+      } else if (/\.(part|ytdl|temp)/.test(name)) {
         const f = path.join(CACHE_DIR, name);
         if (now - fs.statSync(f).mtimeMs > 10 * 60 * 1000) fs.unlinkSync(f);
       }
@@ -266,27 +279,49 @@ function prune() {
 async function download(id) {
   fs.mkdirSync(CACHE_DIR, { recursive: true });
   prune();
+  const staging = fs.mkdtempSync(path.join(CACHE_DIR, ".trailer-"));
   const target = fileFor(id);
+  const partial = path.join(staging, "video.mp4");
+  const args = ["--no-playlist", "-f", TRAILER_FORMAT, "--merge-output-format", "mp4",
+    "--max-filesize", `${MAX_FILE_MB}M`, "--no-mtime", "--force-overwrites", "-q"];
+  const url = `https://www.youtube.com/watch?v=${id}`;
+  const deadline = Date.now() + TRAILER_TIMEOUT_MS;
+  let output = partial;
   try {
-    await ytdlp(["--no-playlist", "-f", TRAILER_FORMAT, "--merge-output-format", "mp4",
-      "--max-filesize", `${MAX_FILE_MB}M`, "--no-mtime", "--force-overwrites", "-q",
-      "-o", target, "--", `https://www.youtube.com/watch?v=${id}`], TRAILER_TIMEOUT_MS);
-  } catch (e) {
-    try { fs.unlinkSync(target); } catch { /* ignoré */ }
-    throw e;
+    try {
+      await ytdlp([...args, "-o", output, "--", url], TRAILER_TIMEOUT_MS, TRAILER_DOWNLOAD_ARGS);
+    } catch (e) {
+      const remaining = deadline - Date.now();
+      if (TRAILER_CONNECTIONS === 1 || remaining <= 0 || !/aria2c exited with code \d+/i.test(e.message)) throw e;
+      // Le repli repart d'un fichier neuf. Les fragments aria2c ne sont pas réutilisables par yt-dlp.
+      output = path.join(staging, "native.mp4");
+      await ytdlp([...args, "--downloader", "http,https:native", "-o", output, "--", url], remaining,
+        ["--concurrent-fragments", String(TRAILER_CONNECTIONS)]);
+    }
+    if (!isMp4(output)) throw new Error("fichier téléchargé illisible (format non MP4)");
+    if (fs.statSync(output).size > MAX_FILE_MB * 1024 * 1024) throw new Error("fichier téléchargé trop volumineux");
+    fs.renameSync(output, target);
+    return target;
+  } finally {
+    try { fs.rmSync(staging, { recursive: true, force: true }); } catch { /* repris par le nettoyage du cache */ }
   }
-  if (!freshFile(id)) {
-    try { fs.unlinkSync(target); } catch { /* ignoré */ }
-    throw new Error("fichier téléchargé illisible (format non MP4)");
-  }
-  return target;
 }
 
-// File d'attente : un téléchargement à la fois, les échecs sont mémorisés 10 min.
+// Une seule tâche par vidéo. Les échecs sont mémorisés 10 min.
 const failed = new Map();   // id -> { until, error }
 const inflight = new Map(); // id -> promesse
-let chain = Promise.resolve();
-let waiting = 0;
+const trailerQueue = [];
+let activeTrailers = 0;
+
+function startQueuedTrailers() {
+  while (activeTrailers < TRAILER_CONCURRENCY && trailerQueue.length) {
+    const { id, resolve, reject } = trailerQueue.shift();
+    activeTrailers++;
+    Promise.resolve().then(() => freshFile(id) || download(id))
+      .then(resolve, reject)
+      .finally(() => { activeTrailers--; startQueuedTrailers(); });
+  }
+}
 
 function getFile(id) {
   const ready = freshFile(id);
@@ -294,15 +329,14 @@ function getFile(id) {
   const known = failed.get(id);
   if (known && known.until > Date.now()) return Promise.reject(known.error);
   if (inflight.has(id)) return inflight.get(id);
-  if (waiting >= MAX_QUEUE) return Promise.reject(Object.assign(new Error("trop de téléchargements en attente"), { status: 429 }));
-  waiting++;
-  const job = chain.then(() => freshFile(id) || download(id));
-  chain = job.catch(() => { /* la chaîne continue */ });
+  if (inflight.size >= MAX_QUEUE) return Promise.reject(Object.assign(new Error("trop de téléchargements en attente"), { status: 429 }));
+  const job = new Promise((resolve, reject) => trailerQueue.push({ id, resolve, reject }));
   const work = job
     .then((file) => { failed.delete(id); return file; })
     .catch((e) => { if (e.status !== 429) failed.set(id, { until: Date.now() + 10 * 60 * 1000, error: e }); throw e; })
-    .finally(() => { waiting--; inflight.delete(id); });
+    .finally(() => { inflight.delete(id); });
   inflight.set(id, work);
+  startQueuedTrailers();
   return work;
 }
 
@@ -390,7 +424,8 @@ if (DASHBOARD_ENABLED) {
     token: TOKEN,
     getFile, videoId, listCache, removeFromCache, clearCache, cookies, ytdlpVersion,
     status: () => ({
-      activeDownloads, waiting, maxHeight: MAX_HEIGHT, cacheTtlHours: FILE_TTL_MS / 3600000,
+      activeDownloads: activeDownloads + activeTrailers, waiting: trailerQueue.length,
+      maxHeight: MAX_HEIGHT, cacheTtlHours: FILE_TTL_MS / 3600000,
       cache: cacheStats(), cookies: cookies.status(),
     }),
   });

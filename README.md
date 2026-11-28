@@ -42,6 +42,8 @@ Exemple pour l'autre projet : `curl -H "Authorization: Bearer $TOKEN" https://to
 | `YTDLP_JS_RUNTIME` | `node` | runtime JS pour YouTube (`off` pour désactiver) |
 | `YTDLP_EXTRA_ARGS` | vide | arguments yt-dlp supplémentaires |
 | `TRAILER_MAX_HEIGHT` | `1080` | hauteur max des trailers |
+| `TRAILER_CONCURRENCY` | `2` | nombre de bandes-annonces distinctes préparées en parallèle (1 à 4) |
+| `TRAILER_CONNECTIONS` | `4` | connexions par téléchargement HTTPS avec aria2 et fragments natifs DASH/HLS en parallèle (1 à 8). Avec `1`, l’API utilise le téléchargement natif de yt-dlp. |
 | `CACHE_TTL_HOURS` · `CACHE_MAX_MB` · `MAX_FILE_MB` | `24` · `2000` · `300` | durée de vie, taille max du cache, taille max d'un fichier |
 | `MAX_CONCURRENT_DOWNLOADS` · `MAX_QUEUE` | `2` · `5` | `/download` en parallèle · trailers en attente |
 | `DOWNLOAD_TIMEOUT_SEC` · `TRAILER_TIMEOUT_SEC` | `7200` · `180` | délais maximum |
