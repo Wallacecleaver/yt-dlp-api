@@ -29,6 +29,8 @@ Variable requise : `API_TOKEN`. Envoie-le dans l'en-tête `Authorization: Bearer
 
 Exemple pour l'autre projet : `curl -H "Authorization: Bearer $TOKEN" https://ton-domaine/trailer/dQw4w9WgXcQ.mp4 -o trailer.mp4`
 
+L’en-tête `Server-Timing` des réponses MP4 indique le temps de préparation du fichier côté API en millisecondes, hors transfert vers le client.
+
 ## Variables d'environnement
 
 | Variable | Défaut | Rôle |

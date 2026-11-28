@@ -287,6 +287,9 @@ async function download(id) {
   const staging = fs.mkdtempSync(path.join(CACHE_DIR, ".trailer-"));
   const target = fileFor(id);
   const partial = path.join(staging, "video.mp4");
+  const metadataBase = path.join(staging, "source");
+  const metadata = `${metadataBase}.info.json`;
+  const saveMetadata = TRAILER_CONNECTIONS > 1 ? ["--write-info-json", "-o", `infojson:${metadataBase}`] : [];
   const args = ["--no-playlist", "-f", TRAILER_FORMAT, "--merge-output-format", "mp4",
     "--max-filesize", `${MAX_FILE_MB}M`, "--no-mtime", "--force-overwrites", "-q"];
   const url = `https://www.youtube.com/watch?v=${id}`;
@@ -294,13 +297,15 @@ async function download(id) {
   let output = partial;
   try {
     try {
-      await ytdlp([...args, "-o", output, "--", url], TRAILER_TIMEOUT_MS, TRAILER_DOWNLOAD_ARGS);
+      await ytdlp([...args, ...saveMetadata, "-o", output, "--", url], TRAILER_TIMEOUT_MS, TRAILER_DOWNLOAD_ARGS);
     } catch (e) {
       const remaining = deadline - Date.now();
       if (TRAILER_CONNECTIONS === 1 || remaining <= 0 || !/aria2c exited with code \d+/i.test(e.message)) throw e;
       // Le repli repart d'un fichier neuf. Les fragments aria2c ne sont pas réutilisables par yt-dlp.
       output = path.join(staging, "native.mp4");
-      await ytdlp([...args, "--downloader", "http:native", "-o", output, "--", url], remaining,
+      // yt-dlp peut réutiliser les URL de formats déjà extraites et les renouvelle si elles ont expiré.
+      const source = fs.existsSync(metadata) ? ["--load-info-json", metadata] : ["--", url];
+      await ytdlp([...args, "--no-write-info-json", "--downloader", "http:native", "-o", output, ...source], remaining,
         TRAILER_FRAGMENT_ARGS);
     }
     if (!isMp4(output)) throw new Error("fichier téléchargé illisible (format non MP4)");
@@ -347,13 +352,18 @@ function getFile(id) {
 
 async function sendTrailer(id, res) {
   if (!id) return res.status(400).json({ error: "identifiant ou lien YouTube invalide" });
+  const started = performance.now();
   let file;
   try { file = await getFile(id); } catch (e) {
     if (e.status === 429) res.set("Retry-After", "30");
     return res.status(e.status || 502).json({ error: String(e.message).slice(0, 300) });
   }
   res.sendFile(file, {
-    headers: { "Content-Type": "video/mp4", "Cache-Control": "private, max-age=600" },
+    headers: {
+      "Content-Type": "video/mp4",
+      "Cache-Control": "private, max-age=600",
+      "Server-Timing": `trailer;dur=${(performance.now() - started).toFixed(1)}`,
+    },
     cacheControl: false,
     dotfiles: "allow",
   });
