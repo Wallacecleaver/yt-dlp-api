@@ -138,10 +138,13 @@ function explain(stderr, fallback) {
 }
 
 function ytdlp(extra, timeout = 30000, defaults = []) {
+  const p = prepare(extra, defaults);
+  return runFile(BIN, p.args, timeout).finally(p.cleanup);
+}
+
+function runFile(bin, args, timeout) {
   return new Promise((resolve, reject) => {
-    const p = prepare(extra, defaults);
-    execFile(BIN, p.args, { timeout, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
-      p.cleanup();
+    execFile(bin, args, { timeout, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
       err ? reject(new Error(explain(stderr, err.message))) : resolve(stdout);
     });
   });
@@ -215,6 +218,9 @@ app.get("/download", (req, res) => {
 // MP4 H.264 jusqu'à TRAILER_MAX_HEIGHT, image + son assemblés par ffmpeg (repli : MP4 tout-en-un).
 const SIMPLE_FORMAT = `b[ext=mp4][protocol=https][height<=${MAX_HEIGHT}]/b[ext=mp4][protocol=https]`;
 const TRAILER_FORMAT = `bv*[height<=${MAX_HEIGHT}][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/${SIMPLE_FORMAT}`;
+const TRACK_PROTOCOLS = new Set(["http", "https", "m3u8_native", "http_dash_segments"]);
+const TRAILER_OPTIONS = ["--no-playlist", "--merge-output-format", "mp4", "--max-filesize", `${MAX_FILE_MB}M`,
+  "--no-mtime", "--force-overwrites", "-q"];
 const TRAILER_FRAGMENT_ARGS = ["--concurrent-fragments", String(Math.min(TRAILER_CONNECTIONS, 4))];
 const TRAILER_DOWNLOAD_ARGS = [...TRAILER_FRAGMENT_ARGS];
 if (TRAILER_CONNECTIONS > 1) {
@@ -281,32 +287,89 @@ function prune() {
   } catch { /* dossier absent */ }
 }
 
+function separatedTracks(info) {
+  const tracks = info.requested_formats;
+  if (info.is_live || !Array.isArray(tracks) || tracks.length !== 2 || !tracks.every((track) =>
+    typeof track?.format_id === "string" && /^[\w-]+$/.test(track.format_id) && TRACK_PROTOCOLS.has(track.protocol))) return null;
+  const [video, audio] = tracks;
+  return video.ext === "mp4" && video.vcodec?.startsWith("avc1") && video.acodec === "none" &&
+    audio.ext === "m4a" && audio.vcodec === "none" && audio.acodec?.startsWith("mp4a") ? tracks : null;
+}
+
+async function downloadTrailerFormat(format, output, source, metadata, remainingTime, useParallel = true, saveMetadata = []) {
+  const args = [...TRAILER_OPTIONS, "-f", format];
+  try {
+    await ytdlp([...args, ...saveMetadata, "-o", output, ...source], remainingTime(), useParallel ? TRAILER_DOWNLOAD_ARGS : []);
+    return output;
+  } catch (e) {
+    if (!useParallel || TRAILER_CONNECTIONS === 1 || !/aria2c exited with code \d+/i.test(e.message)) throw e;
+    // Repartir d'un fichier neuf pour ne pas reprendre des fragments aria2 avec le téléchargeur natif.
+    const nativeOutput = path.join(path.dirname(output), `native-${path.basename(output)}`);
+    const retrySource = fs.existsSync(metadata) ? ["--no-clean-info-json", "--load-info-json", metadata] : source;
+    await ytdlp([...args, "--no-write-info-json", "--downloader", "http:native", "-o", nativeOutput, ...retrySource],
+      remainingTime(), TRAILER_FRAGMENT_ARGS);
+    return nativeOutput;
+  }
+}
+
+async function mergeTrailerTracks(tracks, staging, source, metadata, remainingTime) {
+  const [video, audio] = tracks;
+  const [image, sound] = await Promise.allSettled([
+    downloadTrailerFormat(video.format_id, path.join(staging, "picture.mp4"), source, metadata, remainingTime),
+    downloadTrailerFormat(audio.format_id, path.join(staging, "sound.m4a"), source, metadata, remainingTime, false),
+  ]);
+  if (image.status === "rejected") throw image.reason;
+  if (sound.status === "rejected") throw sound.reason;
+  const output = path.join(staging, "merged.mp4");
+  await runFile("ffmpeg", ["-nostdin", "-v", "error", "-i", image.value, "-i", sound.value,
+    "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart", output], remainingTime());
+  return output;
+}
+
 async function download(id) {
   fs.mkdirSync(CACHE_DIR, { recursive: true });
   prune();
   const staging = fs.mkdtempSync(path.join(CACHE_DIR, ".trailer-"));
   const target = fileFor(id);
-  const partial = path.join(staging, "video.mp4");
   const metadataBase = path.join(staging, "source");
   const metadata = `${metadataBase}.info.json`;
-  const saveMetadata = TRAILER_CONNECTIONS > 1 ? ["--write-info-json", "-o", `infojson:${metadataBase}`] : [];
-  const args = ["--no-playlist", "-f", TRAILER_FORMAT, "--merge-output-format", "mp4",
-    "--max-filesize", `${MAX_FILE_MB}M`, "--no-mtime", "--force-overwrites", "-q"];
   const url = `https://www.youtube.com/watch?v=${id}`;
-  const deadline = Date.now() + TRAILER_TIMEOUT_MS;
-  let output = partial;
+  const deadline = performance.now() + TRAILER_TIMEOUT_MS;
+  const remainingTime = () => {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw new Error("délai de préparation de la bande-annonce dépassé");
+    return remaining;
+  };
+  let source = ["--", url];
+  let output;
   try {
-    try {
-      await ytdlp([...args, ...saveMetadata, "-o", output, "--", url], TRAILER_TIMEOUT_MS, TRAILER_DOWNLOAD_ARGS);
-    } catch (e) {
-      const remaining = deadline - Date.now();
-      if (TRAILER_CONNECTIONS === 1 || remaining <= 0 || !/aria2c exited with code \d+/i.test(e.message)) throw e;
-      // Le repli repart d'un fichier neuf. Les fragments aria2c ne sont pas réutilisables par yt-dlp.
-      output = path.join(staging, "native.mp4");
-      // yt-dlp peut réutiliser les URL de formats déjà extraites et les renouvelle si elles ont expiré.
-      const source = fs.existsSync(metadata) ? ["--load-info-json", metadata] : ["--", url];
-      await ytdlp([...args, "--no-write-info-json", "--downloader", "http:native", "-o", output, ...source], remaining,
-        TRAILER_FRAGMENT_ARGS);
+    // Les installations avec des options personnalisées ou des cookies utilisent la commande existante.
+    if (TRAILER_CONNECTIONS > 1 && !EXTRA_ARGS.length && !fs.existsSync(COOKIES_FILE)) {
+      const raw = await ytdlp([...TRAILER_OPTIONS, "-f", TRAILER_FORMAT, "--skip-download", "--dump-single-json",
+        "--no-clean-info-json", ...source], remainingTime());
+      let info;
+      try { info = JSON.parse(raw); } catch { /* Revenir à la commande standard. */ }
+      if (info?.id === id) {
+        const tracks = separatedTracks(info);
+        // Chaque invocation sélectionne ses pistes dans la liste de formats d'origine.
+        delete info.requested_formats;
+        delete info.requested_downloads;
+        fs.writeFileSync(metadata, JSON.stringify(info), { mode: 0o600 });
+        source = ["--no-clean-info-json", "--load-info-json", metadata];
+        if (tracks) {
+          try {
+            output = await mergeTrailerTracks(tracks, staging, source, metadata, remainingTime);
+          } catch {
+            // Réutiliser l’extraction pour la commande complète si une piste ou la fusion a échoué.
+          }
+        }
+      }
+    }
+    if (!output) {
+      const saveMetadata = TRAILER_CONNECTIONS > 1 && !fs.existsSync(metadata)
+        ? ["--write-info-json", "-o", `infojson:${metadataBase}`] : [];
+      output = await downloadTrailerFormat(TRAILER_FORMAT, path.join(staging, "video.mp4"), source,
+        metadata, remainingTime, true, saveMetadata);
     }
     if (!isMp4(output)) throw new Error("fichier téléchargé illisible (format non MP4)");
     if (fs.statSync(output).size > MAX_FILE_MB * 1024 * 1024) throw new Error("fichier téléchargé trop volumineux");

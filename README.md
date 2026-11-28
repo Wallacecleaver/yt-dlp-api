@@ -45,7 +45,7 @@ L’en-tête `Server-Timing` des réponses MP4 indique le temps de préparation 
 | `YTDLP_EXTRA_ARGS` | vide | arguments yt-dlp supplémentaires |
 | `TRAILER_MAX_HEIGHT` | `1080` | hauteur max des trailers |
 | `TRAILER_CONCURRENCY` | `2` | nombre de bandes-annonces distinctes préparées en parallèle (1 à 4) |
-| `TRAILER_CONNECTIONS` | `8` | connexions par téléchargement HTTPS avec aria2 (1 à 8). Le téléchargement DASH/HLS se limite à 4 fragments en parallèle. Avec `1`, l’API utilise le téléchargement natif de yt-dlp. |
+| `TRAILER_CONNECTIONS` | `8` | connexions par téléchargement HTTPS avec aria2 (1 à 8). Le téléchargement DASH/HLS se limite à 4 fragments en parallèle. Les pistes MP4 H.264 et AAC compatibles peuvent être téléchargées simultanément et assemblées sans réencodage. Avec `1`, l’API utilise le téléchargement natif de yt-dlp. |
 | `CACHE_TTL_HOURS` · `CACHE_MAX_MB` · `MAX_FILE_MB` | `168` · `2000` · `300` | durée de conservation après la dernière lecture, seuil de nettoyage du cache, taille max d'un fichier |
 | `MAX_CONCURRENT_DOWNLOADS` · `MAX_QUEUE` | `2` · `5` | `/download` en parallèle · trailers en attente |
 | `DOWNLOAD_TIMEOUT_SEC` · `TRAILER_TIMEOUT_SEC` | `7200` · `180` | délais maximum |
