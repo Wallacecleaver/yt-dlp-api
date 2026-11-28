@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 ffmpeg 
 RUN install -d -o node -g node -m 0700 /data
 
 WORKDIR /app
-COPY package.json package-lock.json ./
+COPY --chmod=0644 package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund --no-update-notifier
 COPY --chown=node:node server.js dashboard.js ./
 COPY --chown=node:node views ./views
