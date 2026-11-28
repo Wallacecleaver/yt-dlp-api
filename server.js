@@ -33,8 +33,8 @@ const MAX_CONCURRENT_DOWNLOADS = intEnv("MAX_CONCURRENT_DOWNLOADS", 2);
 const DOWNLOAD_TIMEOUT_MS = intEnv("DOWNLOAD_TIMEOUT_SEC", 7200) * 1000;
 const TRAILER_TIMEOUT_MS = intEnv("TRAILER_TIMEOUT_SEC", 180) * 1000;
 const TRAILER_CONCURRENCY = Math.min(4, Math.max(1, Math.floor(intEnv("TRAILER_CONCURRENCY", 2))));
-const TRAILER_CONNECTIONS = Math.min(8, Math.max(1, Math.floor(intEnv("TRAILER_CONNECTIONS", 4))));
-const FILE_TTL_MS = intEnv("CACHE_TTL_HOURS", 24) * 3600 * 1000;
+const TRAILER_CONNECTIONS = Math.min(8, Math.max(1, Math.floor(intEnv("TRAILER_CONNECTIONS", 8))));
+const FILE_TTL_MS = intEnv("CACHE_TTL_HOURS", 168) * 3600 * 1000;
 const MAX_CACHE_BYTES = intEnv("CACHE_MAX_MB", 2000) * 1024 * 1024;
 const MAX_FILE_MB = intEnv("MAX_FILE_MB", 300);
 const MAX_QUEUE = intEnv("MAX_QUEUE", 5);
@@ -215,10 +215,11 @@ app.get("/download", (req, res) => {
 // MP4 H.264 jusqu'à TRAILER_MAX_HEIGHT, image + son assemblés par ffmpeg (repli : MP4 tout-en-un).
 const SIMPLE_FORMAT = `b[ext=mp4][protocol=https][height<=${MAX_HEIGHT}]/b[ext=mp4][protocol=https]`;
 const TRAILER_FORMAT = `bv*[height<=${MAX_HEIGHT}][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/${SIMPLE_FORMAT}`;
-const TRAILER_DOWNLOAD_ARGS = ["--concurrent-fragments", String(TRAILER_CONNECTIONS)];
+const TRAILER_FRAGMENT_ARGS = ["--concurrent-fragments", String(Math.min(TRAILER_CONNECTIONS, 4))];
+const TRAILER_DOWNLOAD_ARGS = [...TRAILER_FRAGMENT_ARGS];
 if (TRAILER_CONNECTIONS > 1) {
   TRAILER_DOWNLOAD_ARGS.push("--downloader", "http:aria2c", "--downloader-args",
-    `aria2c:-x ${TRAILER_CONNECTIONS} -s ${TRAILER_CONNECTIONS} -k 2M --max-tries=2 --timeout=10`);
+    `aria2c:-x ${TRAILER_CONNECTIONS} -s ${TRAILER_CONNECTIONS} -k 1M --max-tries=2 --timeout=10`);
 }
 const fileFor = (id) => path.join(CACHE_DIR, `${id}.mp4`);
 
@@ -253,12 +254,16 @@ function listCache() {
 
 function prune() {
   const now = Date.now();
-  for (const e of listCache()) if (now - e.mtime > FILE_TTL_MS) { try { fs.unlinkSync(e.file); } catch { /* ignoré */ } }
-  const entries = listCache().sort((a, b) => a.mtime - b.mtime);
+  const entries = listCache().filter((e) => {
+    if (now - e.mtime < FILE_TTL_MS) return true;
+    try { fs.unlinkSync(e.file); return false; } catch { return true; }
+  });
   let total = entries.reduce((n, e) => n + e.size, 0);
-  for (const e of entries) {
-    if (total <= MAX_CACHE_BYTES * 0.8) break;
-    try { fs.unlinkSync(e.file); total -= e.size; } catch { /* ignoré */ }
+  if (total > MAX_CACHE_BYTES) {
+    for (const e of entries.sort((a, b) => a.mtime - b.mtime)) {
+      if (total <= MAX_CACHE_BYTES * 0.8) break;
+      try { fs.unlinkSync(e.file); total -= e.size; } catch { /* ignoré */ }
+    }
   }
   try { // restes de téléchargements interrompus
     for (const name of fs.readdirSync(CACHE_DIR)) {
@@ -296,7 +301,7 @@ async function download(id) {
       // Le repli repart d'un fichier neuf. Les fragments aria2c ne sont pas réutilisables par yt-dlp.
       output = path.join(staging, "native.mp4");
       await ytdlp([...args, "--downloader", "http:native", "-o", output, "--", url], remaining,
-        ["--concurrent-fragments", String(TRAILER_CONNECTIONS)]);
+        TRAILER_FRAGMENT_ARGS);
     }
     if (!isMp4(output)) throw new Error("fichier téléchargé illisible (format non MP4)");
     if (fs.statSync(output).size > MAX_FILE_MB * 1024 * 1024) throw new Error("fichier téléchargé trop volumineux");
