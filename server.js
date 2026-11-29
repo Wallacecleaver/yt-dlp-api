@@ -169,10 +169,50 @@ app.get("/stream", async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// ---------- Cache d'extraction ----------
+// L'extraction (YouTube surtout) coûte ~5 s : on garde le résultat INFO_CACHE_MIN minutes (20 par défaut)
+// et /download le réutilise via --load-info-json au lieu de ré-extraire. INFO_CACHE_MIN=0 désactive le cache.
+const INFO_TTL_MS = Number(process.env.INFO_CACHE_MIN ?? 20) * 60 * 1000;
+const infoCache = new Map();   // url -> { at, file }
+const infoPending = new Map(); // url -> extraction en cours (évite les doublons simultanés)
+
+function getInfoFile(url) {
+  const hit = infoCache.get(url);
+  if (hit && Date.now() - hit.at < INFO_TTL_MS && fs.existsSync(hit.file)) return Promise.resolve(hit.file);
+  if (infoPending.has(url)) return infoPending.get(url);
+  const job = ytdlp(["-J", "--no-clean-info-json", "--no-playlist", "--", url], 60000)
+    .then((raw) => {
+      const info = JSON.parse(raw);
+      delete info.requested_formats;   // chaque appel choisit son propre format
+      delete info.requested_downloads;
+      const file = path.join(os.tmpdir(), `ytdlp-info-${crypto.randomUUID()}.json`);
+      fs.writeFileSync(file, JSON.stringify(info), { mode: 0o600 });
+      if (hit) fs.unlink(hit.file, () => {});
+      infoCache.set(url, { at: Date.now(), file });
+      return file;
+    })
+    .finally(() => infoPending.delete(url));
+  infoPending.set(url, job);
+  return job;
+}
+
+function clearInfoCache() {
+  for (const e of infoCache.values()) { try { fs.unlinkSync(e.file); } catch { /* déjà supprimé */ } }
+  infoCache.clear();
+}
+if (INFO_TTL_MS > 0) {
+  setInterval(() => {
+    for (const [u, e] of infoCache) {
+      if (Date.now() - e.at > INFO_TTL_MS) { fs.unlink(e.file, () => {}); infoCache.delete(u); }
+    }
+  }, 60000).unref();
+}
+process.once("exit", clearInfoCache);
+
 // /download?url=...&quality=1080&filename=ma_vod
 // Télécharge la VOD et la renvoie en streaming (pas de stockage), en MPEG-TS.
 let activeDownloads = 0;
-app.get("/download", (req, res) => {
+app.get("/download", async (req, res) => {
   const url = getUrl(req, res); if (!url) return;
   if (activeDownloads >= MAX_CONCURRENT_DOWNLOADS) {
     res.set("Retry-After", "30");
@@ -184,7 +224,14 @@ app.get("/download", (req, res) => {
   const name = String(req.query.filename || "vod").replace(/[^\w.-]+/g, "_").slice(0, 100);
 
   activeDownloads++;
-  const prep = prepare(["-f", fmt, "--no-playlist", "--hls-use-mpegts", "--concurrent-fragments", "4", "-q", "-o", "-", "--", url]);
+  // Extraction réutilisée depuis le cache ; si elle échoue, on retombe sur la commande d'origine.
+  let source = ["--", url];
+  if (INFO_TTL_MS > 0) {
+    try { source = ["--no-clean-info-json", "--load-info-json", await getInfoFile(url)]; }
+    catch { /* repli : yt-dlp ré-extrait lui-même */ }
+  }
+  if (res.destroyed) { activeDownloads--; return; } // le client a coupé pendant l'extraction
+  const prep = prepare(["-f", fmt, "--no-playlist", "--hls-use-mpegts", "--concurrent-fragments", "4", "-q", "-o", "-", ...source]);
   const p = spawn(BIN, prep.args);
   const timer = setTimeout(() => p.kill("SIGKILL"), DOWNLOAD_TIMEOUT_MS);
   let finished = false;
