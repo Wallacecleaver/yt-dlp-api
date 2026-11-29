@@ -8,7 +8,7 @@ const COOKIE = "ytdlp_session";
 const SESSION_MS = 12 * 3600 * 1000;
 const MAX_FAILS = 5;
 const LOCK_MS = 15 * 60 * 1000;
-const ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const { TRAILER_ID } = require("./trailerSources");
 
 const sha = (s) => crypto.createHash("sha256").update(String(s)).digest();
 
@@ -97,8 +97,8 @@ module.exports = function mountDashboard(app, ctx) {
   });
 
   r.post("/api/trailer", async (req, res) => {
-    const id = ctx.videoId(req.body && req.body.url);
-    if (!id) return res.status(400).json({ error: "Lien ou identifiant YouTube invalide." });
+    const id = ctx.trailerId(req.body && req.body.url);
+    if (!id) return res.status(400).json({ error: "Lien AlloCiné ou Dailymotion invalide." });
     try {
       const file = await ctx.getFile(id);
       res.json({ id, bytes: fs.statSync(file).size, url: `/dashboard/trailer/${id}.mp4`, apiPath: `/trailer/${id}.mp4` });
@@ -108,7 +108,7 @@ module.exports = function mountDashboard(app, ctx) {
   });
 
   r.get("/trailer/:id.mp4", async (req, res) => {
-    if (!ID_RE.test(req.params.id)) return res.sendStatus(404);
+    if (!TRAILER_ID.test(req.params.id)) return res.sendStatus(404);
     try {
       const file = await ctx.getFile(req.params.id);
       res.sendFile(file, { headers: { "Content-Type": "video/mp4" }, cacheControl: false, dotfiles: "allow" });
@@ -121,17 +121,10 @@ module.exports = function mountDashboard(app, ctx) {
     })) });
   });
   r.delete("/api/cache/:id", (req, res) => {
-    if (!ID_RE.test(req.params.id)) return res.status(400).json({ error: "identifiant invalide" });
+    if (!TRAILER_ID.test(req.params.id)) return res.status(400).json({ error: "identifiant invalide" });
     res.json({ removed: ctx.removeFromCache(req.params.id) });
   });
   r.delete("/api/cache", (req, res) => res.json({ removed: ctx.clearCache() }));
-
-  r.get("/api/cookies", (req, res) => res.json(ctx.cookies.status()));
-  r.post("/api/cookies", (req, res) => {
-    try { ctx.cookies.save(req.body && req.body.cookies); res.json(ctx.cookies.status()); }
-    catch (e) { res.status(400).json({ error: e.message }); }
-  });
-  r.delete("/api/cookies", (req, res) => { ctx.cookies.remove(); res.json(ctx.cookies.status()); });
 
   r.use((err, req, res, next) => { // JSON invalide, corps trop gros...
     if (res.headersSent) return next(err);

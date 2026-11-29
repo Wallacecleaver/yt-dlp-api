@@ -16,16 +16,15 @@
   <main>
     <section class="stats">
       <div class="card"><small>yt-dlp</small><strong id="st-version">…</strong></div>
-      <div class="card"><small>Cookies YouTube</small><strong id="st-cookies">…</strong></div>
       <div class="card"><small>Cache</small><strong id="st-cache">…</strong></div>
       <div class="card"><small>Téléchargements</small><strong id="st-active">…</strong></div>
     </section>
 
     <section class="card">
       <h2>Bande-annonce</h2>
-      <p class="hint">Colle un lien YouTube ou un identifiant : la vidéo est téléchargée une fois sur le serveur, puis gardée en cache.</p>
+      <p class="hint">Colle le lien d’une bande-annonce AlloCiné ou Dailymotion. Le MP4 préparé est conservé en cache.</p>
       <div class="row">
-        <input id="trailer-url" type="text" placeholder="https://www.youtube.com/watch?v=… ou dQw4w9WgXcQ" autocomplete="off">
+        <input id="trailer-url" type="text" placeholder="https://www.dailymotion.com/video/…" autocomplete="off">
         <button id="trailer-go" type="button">Préparer</button>
       </div>
       <p id="trailer-msg" class="msg"></p>
@@ -51,16 +50,6 @@
       <p id="cache-empty" class="hint" hidden>Aucune vidéo en cache.</p>
     </section>
 
-    <section class="card">
-      <h2>Cookies YouTube</h2>
-      <p class="hint">Si YouTube bloque l'IP du serveur, colle ici un fichier <code>cookies.txt</code> (format Netscape) d'un compte Google <strong>jetable</strong>. Seuls les cookies YouTube/Google sont conservés, et ils ne sont jamais renvoyés au navigateur.</p>
-      <textarea id="cookies-text" rows="5" placeholder="# Netscape HTTP Cookie File&#10;.youtube.com&#9;TRUE&#9;/&#9;TRUE&#9;…" spellcheck="false"></textarea>
-      <div class="row">
-        <button id="cookies-save" type="button">Enregistrer</button>
-        <button id="cookies-delete" class="ghost danger" type="button">Supprimer</button>
-      </div>
-      <p id="cookies-msg" class="msg"></p>
-    </section>
   </main>
 
   <script src="/dashboard/assets/app.js"></script>

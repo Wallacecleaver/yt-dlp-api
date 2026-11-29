@@ -6,6 +6,9 @@ const os = require("os");
 const path = require("path");
 const net = require("net");
 const { execFile, spawn } = require("child_process");
+const { Readable, Transform } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
+const { TRAILER_ID, trailerId, parseTrailerId, findAllocineTrailers, resolveAllocine } = require("./trailerSources");
 
 const app = express();
 app.disable("x-powered-by");
@@ -20,15 +23,13 @@ function intEnv(name, def) {
 const TOKEN = process.env.API_TOKEN;
 const BIN = process.env.YTDLP_BIN || "yt-dlp";
 const EXTRA_ARGS = String(process.env.YTDLP_EXTRA_ARGS || "").split(/\s+/).filter(Boolean);
-// YouTube a besoin d'un runtime JS externe pour résoudre certains liens ("off" pour désactiver).
-const JS_RUNTIME = process.env.YTDLP_JS_RUNTIME || "node";
-// Liste blanche optionnelle de domaines (ex. "youtube.com,youtu.be,twitch.tv"). Vide = tout domaine public.
+// Runtime JS facultatif pour les extracteurs configurés par l’administrateur.
+const JS_RUNTIME = process.env.YTDLP_JS_RUNTIME || "off";
+// Liste blanche facultative pour les routes génériques.
 const ALLOWED_HOSTS = String(process.env.ALLOWED_HOSTS || "")
   .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
 const DATA_DIR = path.resolve(process.env.DATA_DIR || (fs.existsSync("/data") ? "/data" : path.join(process.cwd(), "data")));
-const CACHE_DIR = path.join(DATA_DIR, "cache");
-// Cookies Netscape d'un compte Google jetable (YouTube bloque souvent les IP de VPS).
-const COOKIES_FILE = process.env.COOKIES_FILE || path.join(DATA_DIR, "cookies.txt");
+const CACHE_DIR = path.join(DATA_DIR, "trailer-cache");
 const MAX_CONCURRENT_DOWNLOADS = intEnv("MAX_CONCURRENT_DOWNLOADS", 2);
 const DOWNLOAD_TIMEOUT_MS = intEnv("DOWNLOAD_TIMEOUT_SEC", 7200) * 1000;
 const TRAILER_TIMEOUT_MS = intEnv("TRAILER_TIMEOUT_SEC", 180) * 1000;
@@ -59,7 +60,7 @@ function givenToken(req) {
   return (bearer && bearer[1]) || req.get("x-api-token") || req.query.token;
 }
 
-app.get("/health", (req, res) => res.json({ ok: true }));
+app.get("/health", (req, res) => res.json({ ok: true, trailerSources: ["allocine", "dailymotion"] }));
 
 app.use((req, res, next) => {
   // Le dashboard a sa propre authentification (mot de passe + session).
@@ -89,6 +90,7 @@ function getUrl(req, res) {
     if (!["http:", "https:"].includes(u.protocol)) throw new Error("bad protocol");
     const host = u.hostname.toLowerCase();
     if (isPrivateHost(host)) throw new Error("private host");
+    if (/(^|\.)(youtube(?:-nocookie)?\.com|youtu\.be|googlevideo\.com)\.?$/.test(host)) throw new Error("source disabled");
     if (ALLOWED_HOSTS.length && !ALLOWED_HOSTS.some((a) => host === a || host.endsWith("." + a))) throw new Error("host not allowed");
     return u.toString();
   } catch {
@@ -97,55 +99,21 @@ function getUrl(req, res) {
   }
 }
 
-const ID_RE = /^[A-Za-z0-9_-]{11}$/;
-// Accepte un identifiant YouTube ou un lien youtube.com / youtu.be / shorts / embed.
-function videoId(input) {
-  const text = typeof input === "string" ? input.trim() : "";
-  if (ID_RE.test(text)) return text;
-  try {
-    const u = new URL(text);
-    if (u.protocol !== "https:") return null;
-    let id = null;
-    if (["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"].includes(u.hostname)) {
-      id = u.searchParams.get("v") || (/^\/(?:shorts|embed|live)\/([^/?#]+)/.exec(u.pathname) || [])[1];
-    } else if (u.hostname === "youtu.be") {
-      id = u.pathname.slice(1).split("/")[0];
-    }
-    return ID_RE.test(id || "") ? id : null;
-  } catch { return null; }
-}
-
 // ---------- yt-dlp ----------
-// Arguments communs : runtime JS, cookies (copie temporaire : yt-dlp réécrit parfois le fichier), extras.
 function prepare(extra = [], defaults = []) {
-  const args = ["--no-warnings", "--no-color"];
+  const args = ["--ignore-config", "--no-warnings", "--no-color"];
   if (JS_RUNTIME !== "off") args.push("--js-runtimes", JS_RUNTIME);
-  let copy = null;
-  if (fs.existsSync(COOKIES_FILE)) {
-    copy = path.join(os.tmpdir(), `ytdlp-cookies-${crypto.randomUUID()}.txt`);
-    try { fs.copyFileSync(COOKIES_FILE, copy); fs.chmodSync(copy, 0o600); args.push("--cookies", copy); } catch { copy = null; }
-  }
-  args.push(...defaults, ...EXTRA_ARGS, ...extra);
-  return { args, cleanup() { if (copy) { try { fs.unlinkSync(copy); } catch { /* déjà supprimé */ } } } };
-}
-
-function explain(stderr, fallback) {
-  const text = String(stderr || "");
-  if (/Sign in to confirm|not a bot/i.test(text)) {
-    return "YouTube bloque l'IP du serveur : ajoute un fichier de cookies (COOKIES_FILE, compte Google jetable).";
-  }
-  return text.slice(-500) || fallback;
+  return [...args, ...defaults, ...EXTRA_ARGS, ...extra];
 }
 
 function ytdlp(extra, timeout = 30000, defaults = []) {
-  const p = prepare(extra, defaults);
-  return runFile(BIN, p.args, timeout).finally(p.cleanup);
+  return runFile(BIN, prepare(extra, defaults), timeout);
 }
 
 function runFile(bin, args, timeout) {
   return new Promise((resolve, reject) => {
     execFile(bin, args, { timeout, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
-      err ? reject(new Error(explain(stderr, err.message))) : resolve(stdout);
+      err ? reject(new Error(String(stderr || "").slice(-500) || err.message)) : resolve(stdout);
     });
   });
 }
@@ -170,7 +138,7 @@ app.get("/stream", async (req, res) => {
 });
 
 // ---------- Cache d'extraction ----------
-// L'extraction (YouTube surtout) coûte ~5 s : on garde le résultat INFO_CACHE_MIN minutes (20 par défaut)
+// On garde le résultat INFO_CACHE_MIN minutes (20 par défaut)
 // et /download le réutilise via --load-info-json au lieu de ré-extraire. INFO_CACHE_MIN=0 désactive le cache.
 const INFO_TTL_MS = Number(process.env.INFO_CACHE_MIN ?? 20) * 60 * 1000;
 const infoCache = new Map();   // url -> { at, file }
@@ -232,10 +200,10 @@ app.get("/download", async (req, res) => {
   }
   if (res.destroyed) { activeDownloads--; return; } // le client a coupé pendant l'extraction
   const prep = prepare(["-f", fmt, "--no-playlist", "--hls-use-mpegts", "--concurrent-fragments", "4", "-q", "-o", "-", ...source]);
-  const p = spawn(BIN, prep.args);
+  const p = spawn(BIN, prep);
   const timer = setTimeout(() => p.kill("SIGKILL"), DOWNLOAD_TIMEOUT_MS);
   let finished = false;
-  const done = () => { if (finished) return; finished = true; clearTimeout(timer); prep.cleanup(); activeDownloads--; };
+  const done = () => { if (finished) return; finished = true; clearTimeout(timer); activeDownloads--; };
 
   let started = false;
   let err = "";
@@ -254,26 +222,14 @@ app.get("/download", async (req, res) => {
   p.on("close", (code) => {
     done();
     if (res.writableEnded) return;
-    if (!started && !res.headersSent) res.status(500).json({ error: explain(err, `yt-dlp exit ${code}`) });
+    if (!started && !res.headersSent) res.status(500).json({ error: err.slice(-500) || `yt-dlp exit ${code}` });
     else res.end();
   });
   res.on("close", () => p.kill("SIGKILL")); // le client coupe -> on arrête yt-dlp
 });
 
 // ---------- /trailer : MP4 téléchargé une fois, gardé en cache disque, servi avec Range ----------
-// GET /trailer/<id>.mp4  ou  GET /trailer?url=<lien YouTube ou id>
-// MP4 H.264 jusqu'à TRAILER_MAX_HEIGHT, image + son assemblés par ffmpeg (repli : MP4 tout-en-un).
-const SIMPLE_FORMAT = `b[ext=mp4][protocol=https][height<=${MAX_HEIGHT}]/b[ext=mp4][protocol=https]`;
-const TRAILER_FORMAT = `bv*[height<=${MAX_HEIGHT}][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/${SIMPLE_FORMAT}`;
-const TRACK_PROTOCOLS = new Set(["http", "https", "m3u8_native", "http_dash_segments"]);
-const TRAILER_OPTIONS = ["--no-playlist", "--merge-output-format", "mp4", "--max-filesize", `${MAX_FILE_MB}M`,
-  "--no-mtime", "--force-overwrites", "-q"];
-const TRAILER_FRAGMENT_ARGS = ["--concurrent-fragments", String(Math.min(TRAILER_CONNECTIONS, 4))];
-const TRAILER_DOWNLOAD_ARGS = [...TRAILER_FRAGMENT_ARGS];
-if (TRAILER_CONNECTIONS > 1) {
-  TRAILER_DOWNLOAD_ARGS.push("--downloader", "http:aria2c", "--downloader-args",
-    `aria2c:-x ${TRAILER_CONNECTIONS} -s ${TRAILER_CONNECTIONS} -k 1M --max-tries=2 --timeout=10`);
-}
+const TRAILER_FORMAT = `b[ext=mp4][vcodec^=avc1][acodec^=mp4a][height<=${MAX_HEIGHT}]`;
 const fileFor = (id) => path.join(CACHE_DIR, `${id}.mp4`);
 
 // Un vrai MP4 commence par une boîte « ftyp » (octets 4 à 8).
@@ -334,43 +290,22 @@ function prune() {
   } catch { /* dossier absent */ }
 }
 
-function separatedTracks(info) {
-  const tracks = info.requested_formats;
-  if (info.is_live || !Array.isArray(tracks) || tracks.length !== 2 || !tracks.every((track) =>
-    typeof track?.format_id === "string" && /^[\w-]+$/.test(track.format_id) && TRACK_PROTOCOLS.has(track.protocol))) return null;
-  const [video, audio] = tracks;
-  return video.ext === "mp4" && video.vcodec?.startsWith("avc1") && video.acodec === "none" &&
-    audio.ext === "m4a" && audio.vcodec === "none" && audio.acodec?.startsWith("mp4a") ? tracks : null;
-}
-
-async function downloadTrailerFormat(format, output, source, metadata, remainingTime, useParallel = true, saveMetadata = []) {
-  const args = [...TRAILER_OPTIONS, "-f", format];
-  try {
-    await ytdlp([...args, ...saveMetadata, "-o", output, ...source], remainingTime(), useParallel ? TRAILER_DOWNLOAD_ARGS : []);
-    return output;
-  } catch (e) {
-    if (!useParallel || TRAILER_CONNECTIONS === 1 || !/aria2c exited with code \d+/i.test(e.message)) throw e;
-    // Repartir d'un fichier neuf pour ne pas reprendre des fragments aria2 avec le téléchargeur natif.
-    const nativeOutput = path.join(path.dirname(output), `native-${path.basename(output)}`);
-    const retrySource = fs.existsSync(metadata) ? ["--no-clean-info-json", "--load-info-json", metadata] : source;
-    await ytdlp([...args, "--no-write-info-json", "--downloader", "http:native", "-o", nativeOutput, ...retrySource],
-      remainingTime(), TRAILER_FRAGMENT_ARGS);
-    return nativeOutput;
+async function downloadAllocineMp4(url, output, timeout) {
+  const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(timeout) });
+  const maxBytes = MAX_FILE_MB * 1024 * 1024;
+  if (!response.ok || !response.body || Number(response.headers.get("content-length")) > maxBytes ||
+      !/^video\/mp4\b/i.test(response.headers.get("content-type") || "")) {
+    await response.body?.cancel();
+    return false;
   }
-}
-
-async function mergeTrailerTracks(tracks, staging, source, metadata, remainingTime) {
-  const [video, audio] = tracks;
-  const [image, sound] = await Promise.allSettled([
-    downloadTrailerFormat(video.format_id, path.join(staging, "picture.mp4"), source, metadata, remainingTime),
-    downloadTrailerFormat(audio.format_id, path.join(staging, "sound.m4a"), source, metadata, remainingTime, false),
-  ]);
-  if (image.status === "rejected") throw image.reason;
-  if (sound.status === "rejected") throw sound.reason;
-  const output = path.join(staging, "merged.mp4");
-  await runFile("ffmpeg", ["-nostdin", "-v", "error", "-i", image.value, "-i", sound.value,
-    "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart", output], remainingTime());
-  return output;
+  let bytes = 0;
+  const limit = new Transform({ transform(chunk, encoding, callback) {
+    bytes += chunk.length;
+    if (bytes > maxBytes) callback(new Error("fichier trop volumineux"));
+    else callback(null, chunk);
+  } });
+  await pipeline(Readable.fromWeb(response.body), limit, fs.createWriteStream(output));
+  return isMp4(output);
 }
 
 async function download(id) {
@@ -378,48 +313,31 @@ async function download(id) {
   prune();
   const staging = fs.mkdtempSync(path.join(CACHE_DIR, ".trailer-"));
   const target = fileFor(id);
-  const metadataBase = path.join(staging, "source");
-  const metadata = `${metadataBase}.info.json`;
-  const url = `https://www.youtube.com/watch?v=${id}`;
   const deadline = performance.now() + TRAILER_TIMEOUT_MS;
   const remainingTime = () => {
     const remaining = Math.floor(deadline - performance.now());
-    if (remaining <= 0) throw new Error("délai de préparation de la bande-annonce dépassé");
+    if (remaining <= 0) throw new Error("délai de préparation dépassé");
     return remaining;
   };
-  let source = ["--", url];
-  let output;
   try {
-    // Les installations avec des options personnalisées ou des cookies utilisent la commande existante.
-    if (TRAILER_CONNECTIONS > 1 && !EXTRA_ARGS.length && !fs.existsSync(COOKIES_FILE)) {
-      const raw = await ytdlp([...TRAILER_OPTIONS, "-f", TRAILER_FORMAT, "--skip-download", "--dump-single-json",
-        "--no-clean-info-json", ...source], remainingTime());
-      let info;
-      try { info = JSON.parse(raw); } catch { /* Revenir à la commande standard. */ }
-      if (info?.id === id) {
-        const tracks = separatedTracks(info);
-        // Chaque invocation sélectionne ses pistes dans la liste de formats d'origine.
-        delete info.requested_formats;
-        delete info.requested_downloads;
-        fs.writeFileSync(metadata, JSON.stringify(info), { mode: 0o600 });
-        source = ["--no-clean-info-json", "--load-info-json", metadata];
-        if (tracks) {
-          try {
-            output = await mergeTrailerTracks(tracks, staging, source, metadata, remainingTime);
-          } catch {
-            // Réutiliser l’extraction pour la commande complète si une piste ou la fusion a échoué.
-          }
-        }
-      }
+    const source = parseTrailerId(id);
+    const { dailymotion, mp4 } = source.url ? await resolveAllocine(source, Math.min(3500, remainingTime())) : source;
+    const original = path.join(staging, "allocine.mp4");
+    if (mp4 && await downloadAllocineMp4(mp4, original, Math.min(8000, remainingTime())).catch(() => false)) {
+      fs.renameSync(original, target);
+      return target;
     }
-    if (!output) {
-      const saveMetadata = TRAILER_CONNECTIONS > 1 && !fs.existsSync(metadata)
-        ? ["--write-info-json", "-o", `infojson:${metadataBase}`] : [];
-      output = await downloadTrailerFormat(TRAILER_FORMAT, path.join(staging, "video.mp4"), source,
-        metadata, remainingTime, true, saveMetadata);
+    if (!dailymotion) throw new Error("Bande-annonce AlloCiné indisponible.");
+
+    const output = path.join(staging, "dailymotion.mp4");
+    await runFile(BIN, ["--ignore-config", "--no-playlist", "--no-warnings", "--no-mtime",
+      "--socket-timeout", "8", "--retries", "2", "--fragment-retries", "2", "--abort-on-unavailable-fragments",
+      "--concurrent-fragments", String(Math.min(TRAILER_CONNECTIONS, 4)),
+      "--max-filesize", `${MAX_FILE_MB}M`, "-f", TRAILER_FORMAT, "-q", "-o", output,
+      "--", `https://www.dailymotion.com/video/${dailymotion}`], remainingTime());
+    if (!isMp4(output) || fs.statSync(output).size > MAX_FILE_MB * 1024 * 1024) {
+      throw new Error("Le téléchargement Dailymotion n’a pas produit de MP4 lisible.");
     }
-    if (!isMp4(output)) throw new Error("fichier téléchargé illisible (format non MP4)");
-    if (fs.statSync(output).size > MAX_FILE_MB * 1024 * 1024) throw new Error("fichier téléchargé trop volumineux");
     fs.renameSync(output, target);
     return target;
   } finally {
@@ -462,7 +380,7 @@ function getFile(id) {
 }
 
 async function sendTrailer(id, res) {
-  if (!id) return res.status(400).json({ error: "identifiant ou lien YouTube invalide" });
+  if (!id) return res.status(400).json({ error: "Lien AlloCiné ou Dailymotion invalide." });
   const started = performance.now();
   let file;
   try { file = await getFile(id); } catch (e) {
@@ -480,13 +398,44 @@ async function sendTrailer(id, res) {
   });
 }
 
-app.get("/trailer/:id.mp4", (req, res) => sendTrailer(ID_RE.test(req.params.id) ? req.params.id : null, res));
-app.get("/trailer", (req, res) => sendTrailer(videoId(req.query.url || req.query.id), res));
+app.get("/trailer/:id.mp4", (req, res) => sendTrailer(TRAILER_ID.test(req.params.id) ? req.params.id : null, res));
+app.get("/trailer", (req, res) => sendTrailer(trailerId(req.query.url || req.query.id), res));
+
+const titleSearches = new Map();
+let activeTitleSearches = 0;
+
+app.get("/trailers/search", async (req, res) => {
+  const { title, originalTitle = "", year, frenchYear = "" } = req.query;
+  if (typeof title !== "string" || !title.trim() || title.length > 200 || typeof originalTitle !== "string" ||
+      originalTitle.length > 200 || typeof year !== "string" || !/^\d{4}$/.test(year) ||
+      typeof frenchYear !== "string" || (frenchYear && !/^\d{4}$/.test(frenchYear))) return res.sendStatus(400);
+  const key = JSON.stringify([title, originalTitle, year, frenchYear]);
+  let entry = titleSearches.get(key);
+  if (!entry || entry.until <= Date.now()) {
+    if (activeTitleSearches >= 6) return res.set("Retry-After", "2").sendStatus(429);
+    titleSearches.delete(key);
+    if (titleSearches.size >= 512) titleSearches.delete(titleSearches.keys().next().value);
+    entry = { until: Infinity };
+    activeTitleSearches++;
+    entry.result = findAllocineTrailers({ title: title.trim(), originalTitle: originalTitle.trim(), year, frenchYear })
+      .then((trailers) => {
+        entry.until = Date.now() + (trailers.length ? 6 * 3600_000 : 15 * 60_000);
+        return trailers;
+      }).catch(() => {
+        entry.until = Date.now() + 30_000;
+        return null;
+      }).finally(() => { activeTitleSearches--; });
+    titleSearches.set(key, entry);
+  }
+  const trailers = await entry.result;
+  if (!trailers) return res.sendStatus(502);
+  res.json({ trailers });
+});
 
 app.post("/trailer/:id/preload", async (req, res) => {
   const { id } = req.params;
   res.set("Cache-Control", "no-store");
-  if (!ID_RE.test(id)) return res.sendStatus(400);
+  if (!TRAILER_ID.test(id)) return res.sendStatus(400);
   if (freshFile(id)) return res.sendStatus(204);
   if (inflight.has(id)) return res.sendStatus(202);
   // Le préchargement ne rejoint jamais la file et laisse un créneau aux lectures.
@@ -522,39 +471,6 @@ function clearCache() {
 app.get("/cache", (req, res) => res.json(cacheStats()));
 app.delete("/cache", (req, res) => res.json({ removed: clearCache() }));
 
-// ---------- Cookies YouTube (compte Google jetable) ----------
-function normalizeCookies(text) {
-  const kept = [];
-  let hasAuth = false;
-  for (const raw of String(text || "").replace(/\r/g, "").split("\n")) {
-    const line = raw.replace(/^\s+/, "");
-    if (!line || (line.startsWith("#") && !line.startsWith("#HttpOnly_"))) continue;
-    const parts = line.split("\t");
-    if (parts.length < 7) continue;
-    const domain = parts[0].replace(/^#HttpOnly_/, "").toLowerCase();
-    if (!/(^|\.)(youtube\.com|google\.com|youtube-nocookie\.com)$/.test(domain)) continue; // rien d'autre n'est conservé
-    if (/^(__Secure-)?(1|3)PSID$|^SAPISID$|^LOGIN_INFO$/.test(parts[5])) hasAuth = true;
-    kept.push(parts.slice(0, 7).join("\t"));
-  }
-  return { content: kept.length ? `# Netscape HTTP Cookie File\n${kept.join("\n")}\n` : "", count: kept.length, hasAuth };
-}
-const cookies = {
-  save(text) {
-    const parsed = normalizeCookies(text);
-    if (!parsed.count) throw new Error("Aucun cookie YouTube/Google valide (format Netscape « cookies.txt » attendu).");
-    fs.mkdirSync(path.dirname(COOKIES_FILE), { recursive: true });
-    fs.writeFileSync(COOKIES_FILE, parsed.content, { mode: 0o600 });
-    failed.clear();
-  },
-  remove() { try { fs.unlinkSync(COOKIES_FILE); } catch { /* déjà absent */ } failed.clear(); },
-  status() {
-    try {
-      const parsed = normalizeCookies(fs.readFileSync(COOKIES_FILE, "utf8"));
-      return { present: true, count: parsed.count, hasAuth: parsed.hasAuth, updatedAt: fs.statSync(COOKIES_FILE).mtime.toISOString() };
-    } catch { return { present: false, count: 0, hasAuth: false }; }
-  },
-};
-
 let versionCache = { at: 0, value: null };
 function ytdlpVersion() {
   if (Date.now() - versionCache.at < 60000) return Promise.resolve(versionCache.value);
@@ -569,11 +485,11 @@ if (DASHBOARD_ENABLED) {
   require("./dashboard")(app, {
     password: DASHBOARD_PASSWORD,
     token: TOKEN,
-    getFile, videoId, listCache, removeFromCache, clearCache, cookies, ytdlpVersion,
+    getFile, trailerId, listCache, removeFromCache, clearCache, ytdlpVersion,
     status: () => ({
       activeDownloads: activeDownloads + activeTrailers, waiting: trailerQueue.length,
       maxHeight: MAX_HEIGHT, cacheTtlHours: FILE_TTL_MS / 3600000,
-      cache: cacheStats(), cookies: cookies.status(),
+      cache: cacheStats(),
     }),
   });
 }

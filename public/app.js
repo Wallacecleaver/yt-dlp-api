@@ -32,7 +32,6 @@
     try {
       const s = await api("/status");
       $("#st-version").textContent = s.ytdlp || "introuvable";
-      $("#st-cookies").textContent = s.cookies.present ? s.cookies.count + " cookies" + (s.cookies.hasAuth ? " (connecté)" : "") : "aucun";
       $("#st-cache").textContent = s.cache.files + " vidéo(s) · " + fmtBytes(s.cache.bytes);
       $("#st-active").textContent = s.activeDownloads + " en cours · " + s.waiting + " en file";
     } catch (e) { $("#st-version").textContent = e.message; }
@@ -77,7 +76,7 @@
   $("#trailer-go").addEventListener("click", async () => {
     const btn = $("#trailer-go"), msg = $("#trailer-msg");
     const url = $("#trailer-url").value.trim();
-    if (!url) return say(msg, "Saisis un lien ou un identifiant YouTube.", "error");
+    if (!url) return say(msg, "Saisis un lien AlloCiné ou Dailymotion.", "error");
     btn.disabled = true;
     say(msg, "Téléchargement en cours… (peut prendre quelques secondes)");
     try {
@@ -97,21 +96,6 @@
   $("#cache-clear").addEventListener("click", async () => {
     if (!confirm("Vider tout le cache vidéo ?")) return;
     await api("/cache", { method: "DELETE" });
-    refresh();
-  });
-
-  $("#cookies-save").addEventListener("click", async () => {
-    const msg = $("#cookies-msg");
-    try {
-      const s = await api("/cookies", { method: "POST", body: { cookies: $("#cookies-text").value } });
-      $("#cookies-text").value = "";
-      say(msg, s.count + " cookies enregistrés" + (s.hasAuth ? " (session Google détectée)." : " (aucune session Google détectée)."), s.hasAuth ? "ok" : "");
-      refresh();
-    } catch (e) { say(msg, e.message, "error"); }
-  });
-  $("#cookies-delete").addEventListener("click", async () => {
-    await api("/cookies", { method: "DELETE" });
-    say($("#cookies-msg"), "Cookies supprimés.", "ok");
     refresh();
   });
 

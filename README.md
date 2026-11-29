@@ -4,7 +4,7 @@ Mini API HTTP autour de yt-dlp, à déployer avec WDook (Dockerfile, port 3000).
 
 ## Dashboard
 
-Interface web simple sur `/dashboard` (`/` y redirige) : préparer un trailer et le lire, voir et vider le cache, état de yt-dlp, dépôt des cookies YouTube.
+Le tableau de bord sur `/dashboard` permet de préparer et lire un MP4 depuis Dailymotion ou AlloCiné, et de gérer le cache.
 
 - Activé uniquement si `DASHBOARD_PASSWORD` est défini (8 caractères minimum), dans les variables d'environnement WDook ou dans un fichier `.env` (voir `.env.example`).
 - Connexion par mot de passe, session de 12 h (cookie `HttpOnly`, `SameSite=Strict`), blocage 15 min après 5 échecs.
@@ -24,11 +24,14 @@ Variable requise : `API_TOKEN`. Envoie-le dans l'en-tête `Authorization: Bearer
 | `GET /info?url=` | métadonnées JSON |
 | `GET /stream?url=` | URL directe du flux. Liée à l'IP du serveur : **illisible depuis une autre machine** |
 | `GET /download?url=&quality=1080&filename=nom` | VOD en streaming MPEG-TS, sans stockage (`quality` et `filename` optionnels) |
-| `GET /trailer/<id>.mp4` ou `GET /trailer?url=` | MP4 H.264 téléchargé **une seule fois**, gardé en cache sur le disque et servi avec support de `Range` (pour retransmettre à un autre projet) |
+| `GET /trailers/search?title=&year=` | Trouve les bandes-annonces AlloCiné d’un film par titre et année. `originalTitle` et `frenchYear` sont facultatifs. |
+| `GET /trailer/<id>.mp4` ou `GET /trailer?url=` | Sert le MP4 en cache avec prise en charge de `Range`. Accepte un identifiant renvoyé par la recherche ou, via `url`, un lien AlloCiné ou Dailymotion. |
 | `POST /trailer/<id>/preload` | Prépare un fichier en arrière-plan pour un autre service. `204` si le fichier est prêt et `202` si une préparation est déjà en cours. `429` si aucun créneau n’est disponible pour le préchargement. |
 | `GET /cache` · `DELETE /cache` | taille du cache · vidage |
 
-Exemple pour l'autre projet : `curl -H "Authorization: Bearer $TOKEN" https://ton-domaine/trailer/dQw4w9WgXcQ.mp4 -o trailer.mp4`
+Pour télécharger une VF identifiée sur une fiche AlloCiné, l’API essaie d’abord le MP4 déclaré par le lecteur. Elle utilise la vidéo Dailymotion associée si le MP4 direct est indisponible.
+
+`curl -H "Authorization: Bearer $TOKEN" https://ton-domaine/trailer/dm-xah8kqy.mp4 -o trailer.mp4`
 
 L’en-tête `Server-Timing` des réponses MP4 indique le temps de préparation du fichier côté API en millisecondes, hors transfert vers le client.
 
@@ -39,14 +42,13 @@ L’en-tête `Server-Timing` des réponses MP4 indique le temps de préparation 
 | `API_TOKEN` | — | obligatoire |
 | `DASHBOARD_PASSWORD` | vide | mot de passe du dashboard (8 car. min). Vide = dashboard désactivé |
 | `TRUST_PROXY` | vide | `1` derrière un unique reverse proxy de confiance |
-| `ALLOWED_HOSTS` | vide | domaines autorisés, séparés par des virgules (ex. `youtube.com,youtu.be,twitch.tv`). Vide = tout domaine public. Les adresses locales/privées sont toujours refusées |
-| `DATA_DIR` | `/data` | cache et cookies : monte un volume dessus pour garder le cache entre deux déploiements |
-| `COOKIES_FILE` | `$DATA_DIR/cookies.txt` | cookies Netscape d'un compte Google **jetable** si YouTube bloque l'IP du VPS |
-| `YTDLP_JS_RUNTIME` | `node` | runtime JS pour YouTube (`off` pour désactiver) |
+| `ALLOWED_HOSTS` | vide | Domaines autorisés pour les routes génériques, séparés par des virgules. |
+| `DATA_DIR` | `/data` | Monte un volume à cet emplacement pour conserver le cache vidéo. |
+| `YTDLP_JS_RUNTIME` | `off` | Runtime JS facultatif pour les routes génériques. |
 | `YTDLP_EXTRA_ARGS` | vide | arguments yt-dlp supplémentaires |
 | `TRAILER_MAX_HEIGHT` | `1080` | hauteur max des trailers |
 | `TRAILER_CONCURRENCY` | `2` | nombre de bandes-annonces distinctes préparées en parallèle (1 à 4) |
-| `TRAILER_CONNECTIONS` | `8` | connexions par téléchargement HTTPS avec aria2 (1 à 8). Le téléchargement DASH/HLS se limite à 4 fragments en parallèle. Les pistes MP4 H.264 et AAC compatibles peuvent être téléchargées simultanément et assemblées sans réencodage. Avec `1`, l’API utilise le téléchargement natif de yt-dlp. |
+| `TRAILER_CONNECTIONS` | `8` | Nombre de fragments parallèles pour Dailymotion, plafonné à 4 par téléchargement. |
 | `CACHE_TTL_HOURS` · `CACHE_MAX_MB` · `MAX_FILE_MB` | `168` · `2000` · `300` | durée de conservation après la dernière lecture, seuil de nettoyage du cache, taille max d'un fichier |
 | `MAX_CONCURRENT_DOWNLOADS` · `MAX_QUEUE` | `2` · `5` | `/download` en parallèle · trailers en attente |
 | `DOWNLOAD_TIMEOUT_SEC` · `TRAILER_TIMEOUT_SEC` | `7200` · `180` | délais maximum |
@@ -59,7 +61,7 @@ Sur un hôte Linux avec Docker Engine 25 ou plus récent et Docker Compose 2.30 
 2. Crée `.env.vpn/` avec `umask 077`, puis place ton profil OpenVPN dans `.env.vpn/tunnel.ovpn`. La ligne `remote` doit utiliser une adresse IP. [Profils OpenVPN avec Gluetun](https://github.com/qdm12/gluetun-wiki/blob/main/setup/openvpn-configuration-file.md)
 3. Dans `.env.vpn/credentials.env`, indique `OPENVPN_USER` et `OPENVPN_PASSWORD` sous la forme `NOM=valeur`, sans guillemets. Pour une sortie française avec VPNBook, récupère les identifiants affichés sur la page du profil. Le fournisseur renouvelle régulièrement son mot de passe. [VPNBook](https://www.vpnbook.com/freevpn/openvpn)
 
-Pour une installation existante, veille à rattacher son volume `/data` avant la bascule. Il contient le cache et les éventuels cookies. Avec un gestionnaire de déploiement par Dockerfile, arrête les redéploiements de cette instance avant de libérer son port pour la pile Compose.
+Pour une installation existante, rattache le volume `/data` avant la bascule. Avec un gestionnaire de déploiement par Dockerfile, arrête les redéploiements de cette instance avant de libérer son port pour la pile Compose.
 
 ```sh
 docker compose -f docker-compose.vpn.yml config --quiet &&
@@ -78,4 +80,4 @@ docker compose -f docker-compose.vpn.yml up -d --force-recreate --wait gluetun a
 
 ## Maintenance
 
-yt-dlp est installé en « latest » au build : reconstruis l'image régulièrement, YouTube casse souvent les anciennes versions.
+L’image utilise la dernière publication de yt-dlp au moment de sa construction.
