@@ -432,6 +432,7 @@ const failed = new Map();   // id -> { until, error }
 const inflight = new Map(); // id -> promesse
 const trailerQueue = [];
 let activeTrailers = 0;
+let preloadingTrailer = false;
 
 function startQueuedTrailers() {
   while (activeTrailers < TRAILER_CONCURRENCY && trailerQueue.length) {
@@ -481,6 +482,27 @@ async function sendTrailer(id, res) {
 
 app.get("/trailer/:id.mp4", (req, res) => sendTrailer(ID_RE.test(req.params.id) ? req.params.id : null, res));
 app.get("/trailer", (req, res) => sendTrailer(videoId(req.query.url || req.query.id), res));
+
+app.post("/trailer/:id/preload", async (req, res) => {
+  const { id } = req.params;
+  res.set("Cache-Control", "no-store");
+  if (!ID_RE.test(id)) return res.sendStatus(400);
+  if (freshFile(id)) return res.sendStatus(204);
+  if (inflight.has(id)) return res.sendStatus(202);
+  // Le préchargement ne rejoint jamais la file et laisse un créneau aux lectures.
+  if (preloadingTrailer || trailerQueue.length || activeTrailers >= TRAILER_CONCURRENCY - 1 || inflight.size >= MAX_QUEUE) {
+    return res.set("Retry-After", "60").sendStatus(429);
+  }
+  preloadingTrailer = true;
+  try {
+    await getFile(id);
+    return res.sendStatus(204);
+  } catch (error) {
+    return res.sendStatus(error.status || 502);
+  } finally {
+    preloadingTrailer = false;
+  }
+});
 
 // ---------- Cache : taille / vidage ----------
 function cacheStats() {

@@ -25,6 +25,7 @@ Variable requise : `API_TOKEN`. Envoie-le dans l'en-tête `Authorization: Bearer
 | `GET /stream?url=` | URL directe du flux. Liée à l'IP du serveur : **illisible depuis une autre machine** |
 | `GET /download?url=&quality=1080&filename=nom` | VOD en streaming MPEG-TS, sans stockage (`quality` et `filename` optionnels) |
 | `GET /trailer/<id>.mp4` ou `GET /trailer?url=` | MP4 H.264 téléchargé **une seule fois**, gardé en cache sur le disque et servi avec support de `Range` (pour retransmettre à un autre projet) |
+| `POST /trailer/<id>/preload` | Prépare un fichier en arrière-plan pour un autre service. `204` si le fichier est prêt et `202` si une préparation est déjà en cours. `429` si aucun créneau n’est disponible pour le préchargement. |
 | `GET /cache` · `DELETE /cache` | taille du cache · vidage |
 
 Exemple pour l'autre projet : `curl -H "Authorization: Bearer $TOKEN" https://ton-domaine/trailer/dQw4w9WgXcQ.mp4 -o trailer.mp4`
